@@ -1495,6 +1495,10 @@ local function dropdownControl(win, ctrl, cfg)
 
 	-- locked = shown greyed out and unclickable (api:SetLocked); dims = the parts that grey out per option
 	local locked, dims = {}, {}
+	-- rows are (re)built from allOpts; api:SetOptions swaps the list in place (e.g. a live player list)
+	local function buildRows()
+	for _, r in ipairs(rows) do r:Destroy() end
+	rows, dims, cbFills = {}, {}, {}
 	for i, opt in ipairs(allOpts) do
 		local ob = new("TextButton", { Parent = menu, LayoutOrder = i, AutoButtonColor = false,
 			BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, OPT_H),
@@ -1544,6 +1548,8 @@ local function dropdownControl(win, ctrl, cfg)
 		end)
 	end
 	layout()
+	end
+	buildRows()
 
 	-- ⭐ FILTER = .Visible only, and ONE re-measure per keystroke. WindUI does its two recalcs INSIDE
 	-- the per-option loop, i.e. O(n) layout reads per keypress on a long list. Plain-text find (the
@@ -1622,6 +1628,17 @@ local function dropdownControl(win, ctrl, cfg)
 			end
 		end,
 		SetDisabled = function(_, v) disabled = v and true or false; if disabled and isOpen then close() end; applyDisabled() end,
+		-- replace the option list (rebuilds the rows); the current pick and hidden/locked sets are kept
+		SetOptions = function(self, list)
+			allOpts = type(list) == "table" and list or {}
+			cfg.Options = allOpts
+			buildRows()
+			local l = {}
+			for o in pairs(locked) do l[#l + 1] = o end
+			if #l > 0 then self:SetLocked(l) end
+			if multi then refreshPreview() end
+			applyFilter()
+		end,
 		-- hide these options (a list of names); a hidden option that was selected is deselected and Callback fires
 		SetHidden = function(_, list)
 			hidden = {}

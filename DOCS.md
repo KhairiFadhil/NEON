@@ -160,6 +160,7 @@ local d = Tab:Dropdown{ Title = "Weather", Options = {"CLEAR","RAIN","STORM"}, D
               Tooltip   = "Unlock at level 10",-- shown on hover (great for explaining a disabled one)
               Callback  = function(opt) end }  -- :Set/:Get string. Popup scrolls when options overflow.
 d:SetDisabled(false)   -- toggle the disabled state at runtime
+d:SetOptions({"CLEAR","FOG"})  -- replace the list at runtime (e.g. live player names); the pick is kept
 ```
 
 **Multi-select variant** — `Multi = true` turns options into checkboxes; the menu stays open and
