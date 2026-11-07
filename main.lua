@@ -1342,6 +1342,11 @@ local function dropdownControl(win, ctrl, cfg)
 	-- Rows get the icon left of a left-aligned label; a single-select button shows the picked option's icon.
 	-- Game art keeps its own colours (makeIcon). Options with no entry still line up with the ones that have one.
 	local icons = type(cfg.Icons) == "table" and cfg.Icons or nil
+	-- ⭐ OPTION COLOURS (2026-11-07): cfg.Colors = { [option] = Color3 } tints that option's label in the list and, on a
+	-- single-select, the button text while it is the pick. Options with no entry keep INK.
+	local colors = type(cfg.Colors) == "table" and cfg.Colors or nil
+	local function inkOf(o) return (colors and o ~= nil and colors[o]) or INK end
+	if not multi then vlbl.TextColor3 = inkOf(value) end
 	local hIcon
 	if icons and not multi then
 		hIcon = new("ImageLabel", { Parent = btn, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
@@ -1502,7 +1507,7 @@ local function dropdownControl(win, ctrl, cfg)
 	for i, opt in ipairs(allOpts) do
 		local ob = new("TextButton", { Parent = menu, LayoutOrder = i, AutoButtonColor = false,
 			BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, OPT_H),
-			Text = multi and "" or string.upper(opt), TextColor3 = INK, FontFace = bodyFont(), TextSize = 12 })
+			Text = multi and "" or string.upper(opt), TextColor3 = inkOf(opt), FontFace = bodyFont(), TextSize = 12 })
 		if multi then   -- checkbox on the left + left-aligned label
 			local cbx = new("Frame", { Parent = ob, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 11, 0.5, 0),
 				Size = UDim2.fromOffset(15, 15), BackgroundColor3 = INK, BackgroundTransparency = 1 })
@@ -1516,7 +1521,7 @@ local function dropdownControl(win, ctrl, cfg)
 			if ic then ic.AnchorPoint = Vector2.new(0, 0.5); ic.Position = UDim2.new(0, 33, 0.5, 0) end
 			local lx = icons and 55 or 34
 			local lbl = new("TextLabel", { Parent = ob, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, lx, 0.5, 0), Size = UDim2.new(1, -(lx + 6), 1, 0), Text = string.upper(opt), TextColor3 = INK,
+				Position = UDim2.new(0, lx, 0.5, 0), Size = UDim2.new(1, -(lx + 6), 1, 0), Text = string.upper(opt), TextColor3 = inkOf(opt),
 				FontFace = bodyFont(), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
 			dims[opt] = { lbl = lbl, st = st, ic = ic }
 		elseif icons then   -- icon on the left + left-aligned label
@@ -1524,7 +1529,7 @@ local function dropdownControl(win, ctrl, cfg)
 			local ic = makeIcon(ob, icons[opt], 16, 0)
 			if ic then ic.AnchorPoint = Vector2.new(0, 0.5); ic.Position = UDim2.new(0, 12, 0.5, 0) end
 			local lbl = new("TextLabel", { Parent = ob, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, 36, 0.5, 0), Size = UDim2.new(1, -42, 1, 0), Text = string.upper(opt), TextColor3 = INK,
+				Position = UDim2.new(0, 36, 0.5, 0), Size = UDim2.new(1, -42, 1, 0), Text = string.upper(opt), TextColor3 = inkOf(opt),
 				FontFace = bodyFont(), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
 				TextTruncate = Enum.TextTruncate.AtEnd })
 			dims[opt] = { lbl = lbl, ic = ic }
@@ -1542,7 +1547,7 @@ local function dropdownControl(win, ctrl, cfg)
 				refreshPreview()
 				if cfg.Callback then task.spawn(cfg.Callback, selectedList()) end
 			else
-				value = opt; vlbl.Text = string.upper(opt); setHeaderIcon(opt); close()
+				value = opt; vlbl.Text = string.upper(opt); vlbl.TextColor3 = inkOf(opt); setHeaderIcon(opt); close()
 				if cfg.Callback then task.spawn(cfg.Callback, opt) end
 			end
 		end)
@@ -1624,7 +1629,7 @@ local function dropdownControl(win, ctrl, cfg)
 				if type(v) == "table" then for _, o in ipairs(v) do selSet[o] = true end end
 				refreshChecks(); refreshPreview()
 			else
-				value = v; vlbl.Text = string.upper(v); setHeaderIcon(v)
+				value = v; vlbl.Text = string.upper(v); vlbl.TextColor3 = inkOf(v); setHeaderIcon(v)
 			end
 		end,
 		SetDisabled = function(_, v) disabled = v and true or false; if disabled and isOpen then close() end; applyDisabled() end,

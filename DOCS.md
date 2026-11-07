@@ -185,6 +185,14 @@ Tab:Dropdown{ Title = "Bait", Options = {"WORMTEC","PRAWNTEC","SQUIDTEC"}, Defau
               Callback = function(opt) end }
 ```
 
+**Option colours** — `Colors` maps an option to a `Color3` for its label (e.g. an item rarity). Rows use it, and a
+single-select button uses it while that option is picked. Options without an entry keep the theme ink.
+
+```lua
+Tab:Dropdown{ Title = "Targets", Options = {"AK47","Glock"}, Multi = true,
+              Colors = { AK47 = Color3.fromRGB(185, 90, 0), Glock = Color3.fromRGB(0, 95, 200) } }
+```
+
 ### Segmented (button group)
 ```lua
 Tab:Segmented{ Title = "Difficulty", Options = {"EASY","NORMAL","HARD"}, Default = "NORMAL",
