@@ -1050,20 +1050,6 @@ function Tab:Group(cfg)
 	return {}
 end
 
--- ⭐ DROPDOWN GROUP: a Dropdown that owns a panel, like ToggleGroup owns one (2026-12-16, user: "Vehicle Type" heads its
--- Vehicle + Auto Repair rows). Same row, same accordion; the chevron sits right of the dropdown button.
---     DropdownGroup{ Title = ..., Options = {...}, Default = ..., Callback = function(v) end,
---                    Settings = function(sub) sub:Dropdown{...}; sub:Toggle{...} end }
-function Tab:DropdownGroup(cfg)
-	local win = self._win
-	autosaveCb(win, cfg)
-	local _, left, top, ctrl = makeRow(self._page, cfg)
-	addLabelAndBadge(top, cfg); addDesc(left, cfg)
-	local api = dropdownControl(win, ctrl, cfg)
-	attachPanel(self, win, cfg, ctrl)
-	return api
-end
-
 function Tab:Checkbox(cfg)
 	local win = self._win
 	autosaveCb(win, cfg)
@@ -1722,6 +1708,21 @@ function Tab:Dropdown(cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
 	return dropdownControl(win, ctrl, cfg)
 end
+
+-- ⭐ DROPDOWN GROUP: a Dropdown that owns a panel, like ToggleGroup owns one (2026-12-16, user: "Vehicle Type" heads its
+-- Vehicle + Auto Repair rows). Same row, same accordion; the chevron sits right of the dropdown button.
+--     DropdownGroup{ Title = ..., Options = {...}, Default = ..., Callback = function(v) end,
+--                    Settings = function(sub) sub:Dropdown{...}; sub:Toggle{...} end }
+function Tab:DropdownGroup(cfg)
+	local win = self._win
+	autosaveCb(win, cfg)
+	local _, left, top, ctrl = makeRow(self._page, cfg)
+	addLabelAndBadge(top, cfg); addDesc(left, cfg)
+	local api = dropdownControl(win, ctrl, cfg)
+	attachPanel(self, win, cfg, ctrl)
+	return api
+end
+-- (after dropdownControl: it is a local defined above Tab:Dropdown, so an earlier definition saw nil)
 
 -- Colour picker: pick from preset swatches. Override the set with Swatches = { "RRGGBB", ... }.
 function Tab:Colorpicker(cfg)
