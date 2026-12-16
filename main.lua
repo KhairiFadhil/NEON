@@ -931,20 +931,9 @@ function Tab:Toggle(cfg)
 	return api
 end
 
--- ⭐ TOGGLE GROUP: a toggle that OWNS a panel of sub-settings (2026-09-23, user "kenapa ga di buat
--- jadi component berbeda aja" — and they were right). Its own component precisely BECAUSE the previous
--- bolt-on kept post-editing a card makeRow had already laid out: reaching through ctrl.Parent.Parent,
--- adding a column to a frame built without one, and fighting that structure every revision. Here the
--- card is set up for a column from the first line, and Tab:Toggle goes back to being untouched.
---     ToggleGroup{ Title = ..., Settings = function(sub) sub:Dropdown{...}; sub:Slider{...} end }
--- `sub` is an ordinary Tab whose page is the panel, so every existing builder works inside it.
-function Tab:ToggleGroup(cfg)
-	local win = self._win
-	autosaveCb(win, cfg)
-	local _, left, top, ctrl = makeRow(self._page, cfg)
-	addLabelAndBadge(top, cfg); addDesc(left, cfg)
-	local api = toggleControl(win, ctrl, cfg)
-
+-- the ACCORDION PANEL shared by ToggleGroup and Group (extracted 2026-11-25): `ctrl` (the row's right-hand control)
+-- gains the chevron, the card gains the clipped panel, and cfg.Settings(sub) builds its rows into it.
+local function attachPanel(self, win, cfg, ctrl)
 	-- THE PANEL LIVES INSIDE THE CARD: one outer shape, so there is no seam between two rounded
 	-- containers — the thing that made the old sibling panel always read as a second card.
 	local content = ctrl.Parent
@@ -1028,8 +1017,50 @@ function Tab:ToggleGroup(cfg)
 			tween(wrap, { Size = UDim2.new(1, -20, 0, 0) })
 		end
 	end)
+end
+
+-- ⭐ TOGGLE GROUP: a toggle that OWNS a panel of sub-settings (2026-09-23, user "kenapa ga di buat
+-- jadi component berbeda aja" — and they were right). Its own component precisely BECAUSE the previous
+-- bolt-on kept post-editing a card makeRow had already laid out: reaching through ctrl.Parent.Parent,
+-- adding a column to a frame built without one, and fighting that structure every revision. Here the
+-- card is set up for a column from the first line, and Tab:Toggle goes back to being untouched.
+--     ToggleGroup{ Title = ..., Settings = function(sub) sub:Dropdown{...}; sub:Slider{...} end }
+-- `sub` is an ordinary Tab whose page is the panel, so every existing builder works inside it.
+function Tab:ToggleGroup(cfg)
+	local win = self._win
+	autosaveCb(win, cfg)
+	local _, left, top, ctrl = makeRow(self._page, cfg)
+	addLabelAndBadge(top, cfg); addDesc(left, cfg)
+	local api = toggleControl(win, ctrl, cfg)
+
+	attachPanel(self, win, cfg, ctrl)
 
 	bindFlag(win, cfg, function() return api:Get() end, function(v) api:Set(v) end)
+	return api
+end
+
+-- ⭐ GROUP: ToggleGroup's accordion WITHOUT the switch (2026-11-25, user: a panel that only expands). Same card, same
+-- panel; the chevron is the whole control. Nothing to Set/Get; SetVisible/SetDisabled come from the row wrapper.
+--     Group{ Title = ..., Desc = ..., Settings = function(sub) sub:Input{...}; sub:Button{...} end }
+function Tab:Group(cfg)
+	local win = self._win
+	local _, left, top, ctrl = makeRow(self._page, cfg)
+	addLabelAndBadge(top, cfg); addDesc(left, cfg)
+	attachPanel(self, win, cfg, ctrl)
+	return {}
+end
+
+-- ⭐ DROPDOWN GROUP: a Dropdown that owns a panel, like ToggleGroup owns one (2026-12-16, user: "Vehicle Type" heads its
+-- Vehicle + Auto Repair rows). Same row, same accordion; the chevron sits right of the dropdown button.
+--     DropdownGroup{ Title = ..., Options = {...}, Default = ..., Callback = function(v) end,
+--                    Settings = function(sub) sub:Dropdown{...}; sub:Toggle{...} end }
+function Tab:DropdownGroup(cfg)
+	local win = self._win
+	autosaveCb(win, cfg)
+	local _, left, top, ctrl = makeRow(self._page, cfg)
+	addLabelAndBadge(top, cfg); addDesc(left, cfg)
+	local api = dropdownControl(win, ctrl, cfg)
+	attachPanel(self, win, cfg, ctrl)
 	return api
 end
 
@@ -1959,7 +1990,7 @@ local function rowState(row, api)
 	function api:IsDisabled() return api.Disabled == true end
 	return api
 end
-for _, name in ipairs({ "Toggle", "ToggleGroup", "Checkbox", "Slider", "Number", "Input", "Keybind", "Segmented",
+for _, name in ipairs({ "Toggle", "ToggleGroup", "Group", "Checkbox", "Slider", "Number", "Input", "Keybind", "Segmented",
 	"Dropdown", "Colorpicker", "Button" }) do
 	local build = Tab[name]
 	if build then
@@ -2001,7 +2032,11 @@ function Tab:Section(cfg)
 	-- element. Bottom 2 + the page's 10 list gap = 12 below, matching the 12 above.
 	pad(inner, firstOnPage and 0 or 12, 24, 2, 24)
 	hlist(inner, 9).VerticalAlignment = Enum.VerticalAlignment.Center
-	new("Frame", { Parent = inner, LayoutOrder = 1, BackgroundColor3 = INK, BorderSizePixel = 0, Size = UDim2.fromOffset(16, 2.5) })
+	-- ⭐ cfg.Icon (2026-12-16, user: "ganti ke logo tiap job") replaces the dash: a Lucide name or an asset id. Game art is
+	-- a white mask, unreadable on this theme, so it is inked like the label.
+	local ic = type(cfg) == "table" and cfg.Icon and makeIcon(inner, cfg.Icon, 16, 1) or nil
+	if ic then ic.ImageColor3 = INK
+	else new("Frame", { Parent = inner, LayoutOrder = 1, BackgroundColor3 = INK, BorderSizePixel = 0, Size = UDim2.fromOffset(16, 2.5) }) end
 	local l = label(inner, string.upper(title), 11, Enum.FontWeight.ExtraBold, INK)
 	l.LayoutOrder = 2; l.TextTransparency = 0.15
 	return sec

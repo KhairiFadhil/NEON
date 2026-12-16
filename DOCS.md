@@ -116,6 +116,20 @@ t:Set(true)      -- boolean
 print(t:Get())   -- boolean
 ```
 
+### ToggleGroup / Group (expandable panel)
+```lua
+Tab:ToggleGroup{ Title = "Auto Farm", Default = false, Callback = function(on) end,
+                 Settings = function(sub) sub:Dropdown{ ... }; sub:Slider{ ... } end }  -- a toggle + chevron
+Tab:Group{ Title = "Bobber Spots", Desc = "Custom cast points",
+           Settings = function(sub) sub:Input{ ... }; sub:Button{ ... } end }      -- chevron only, no switch
+```
+`sub` is an ordinary Tab whose page is the panel, so every element works inside it. The chevron opens and
+closes the panel as an accordion. `Group` has nothing to Set/Get; it still gets SetVisible/SetDisabled.
+
+
+`Tab:DropdownGroup{...}` is the same panel under a **Dropdown** row: every Dropdown option (`Options`, `Default`,
+`Callback`, `Icons`, `Colors`) plus `Settings = function(sub) ... end`. Returns the dropdown's API.
+
 ### Checkbox
 ```lua
 Tab:Checkbox{ Title = "Auto-Loot", Default = true, Callback = function(on) end }  -- :Set/:Get boolean
@@ -216,6 +230,7 @@ Tab:Button{ Title = "Rejoin", Text = "EXECUTE", Badge = "SPICY", Feature = true,
 ### Section (header/divider)
 ```lua
 Tab:Section("Combat")   -- or Tab:Section({ Title = "Combat" })
+Tab:Section({ Title = "Fishing", Icon = "fish" })   -- Icon (Lucide or asset id) replaces the dash
 ```
 
 ### Stats (tile row)
