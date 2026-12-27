@@ -65,8 +65,48 @@ local Window = NEON:CreateWindow({
 | `Window:SaveConfig([name])` | Save all values to a JSON file |
 | `Window:LoadConfig([name])` | Load values from a JSON file |
 
-Behaviour: **auto-fits the player's screen** — on mobile / small viewports the whole menu scales
-down so it never overflows or gets cut off (re-fits on rotation; stops once you manually resize).
+**Tabs:** they share the row evenly while every name fits. When one would not, only the open tab keeps its name and
+the others fold to their icons, so give every tab an `Icon` (without one it shows its first three letters).
+
+**Languages:** `CreateWindow{ Languages = { { "en", "English" }, { "id", "Bahasa Indonesia" } }, Strings = { id = { ["Job"] =
+"Pekerjaan" } } }`. Write the panel in English; every title, description, option, button and placeholder is looked up in
+the active table, and a missing entry stays English. Only what is shown changes: callbacks still get the English option.
+"Auto" follows the player's region (`GetCountryRegionForPlayerAsync`), English when it is unknown or not shipped. The user
+can pick one in the menu settings; it switches in place and is saved. `Tab:Language()` puts the same picker on any page. Search works in both languages.
+
+**Errors never escape:** every handler, spawned thread and `Callback` runs guarded, so a failure is not printed to the
+game's log. `NEON.SetErrorHandler(function(message) ... end)` hears about it.
+
+For rows you draw yourself: `Window:Palette()` returns ink, accent, muted and danger; `Window:Say(label, text)` sets a
+caption that follows the language; `Window:Tr(text)` only translates.
+
+**Sections are places:** `local gear = Tab:Section{ Title = "Gear", Icon = "hammer" }` returns a Tab: `gear:Toggle{...}` puts
+the row inside it, whenever that code runs, so the page order is set by the sections and not by the code order.
+`IconMask = true` inks a row's or a dropdown's game art like a glyph (for white-mask icons). `Order = n` on a row moves it below rows with a lower number in the same place. `Segmented` takes `Settings` like `ToggleGroup`; `Group{ Open = true }` starts open and `:SetOpen(bool)` drives it.
+
+**Menu settings:** the sliders icon at the end of the status strip opens the menu's own page: Theme (8 presets), Size,
+Floating Button (the closed menu becomes a small draggable button instead of the pill) and Menu Key. The choices are
+saved to `PrefsFile` (default `NEON_ui.json`) and applied before anything is drawn. `Settings = false` in
+`CreateWindow` removes it; `Accent = "RRGGBB"` and `MenuButton = true` set the defaults. From code:
+`Window:SetAccent(color)`, `:SetSize(1.2)`, `:SetMenuButton(bool)`, `:SetToggleKey(Enum.KeyCode.K)`,
+`:SetOpen(bool)`, `:IsOpen()`. One color is the whole theme: the text color is worked out from it (at least 8:1).
+
+**Search:** the magnifier in the header (or Ctrl+F) searches every tab by title, description and section; dropdown
+options count when nothing else matches. Results are the real rows, usable in place; a match inside a closed group
+opens it, and a tab's name above its matches jumps there. `Search = false` in `CreateWindow` removes it,
+`SearchText` changes the placeholder, and `Keywords = "..."` on an element adds words it can be found by.
+
+**Rows:** tapping a title opens a group's panel, or shows the hidden description on a small screen; it never flips a
+switch. Each tab keeps its own scroll position. A `Danger` button asks for a second press within 3 s (`ConfirmText`,
+or `Confirm = false` to skip it). Slider callbacks fire only when the value changes.
+
+**Small screens:** when fitting would push the text under 90%, the window switches to a compact layout: text keeps
+its size, `Desc` lines hide, paddings tighten, the panel narrows and the list takes the height that is left. Under
+600px wide the row icons hide and a control that no longer fits wraps below its title. Shrinking the panel with the
+corner grip does the same. Below 380px of width the text scales down as a last resort.
+
+Behaviour: **auto-fits the player's screen** — a slightly small viewport scales the whole menu
+down so it never overflows or gets cut off (re-fits on rotation; a manual resize keeps its zoom).
 Drag by the navbar or the bottom handle · **the corner grip resizes responsively — it zooms the
 whole menu (fonts, spacing, controls) via a UIScale** · minimize via the hamburger (accordion) ·
 `ToggleKey` shows/hides · the list caps and scrolls when a tab overflows (short tabs shrink to

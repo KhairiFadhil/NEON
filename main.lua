@@ -18,10 +18,106 @@ local UserInputService  = game:GetService("UserInputService")
 local TweenService      = game:GetService("TweenService")
 local RunService        = game:GetService("RunService")
 
+------------------------------------------------------------------- nothing escapes
+-- An error in an event handler or a spawned thread is printed by the engine as "Script ''", and a game can listen to that
+-- log. So no handler here runs bare: signals connect through listen(), and `task` below is the real one with its callbacks
+-- guarded -- a caller's own Callback included. NEON.SetErrorHandler(fn) hears about a failure (each message at most 3 times).
+local OnError, seenErrors = {}, {}
+local function guard(f)
+	return function(...)
+		local r = table.pack(pcall(f, ...))
+		if r[1] then return table.unpack(r, 2, r.n) end
+		local m = tostring(r[2])
+		seenErrors[m] = (seenErrors[m] or 0) + 1
+		if OnError.fn and seenErrors[m] <= 3 then pcall(OnError.fn, m) end
+	end
+end
+local function listen(signal, f) return signal:Connect(guard(f)) end
+local rawTask = task
+local task = { wait = rawTask.wait,
+	spawn = function(f, ...) return rawTask.spawn(guard(f), ...) end,
+	defer = function(f, ...) return rawTask.defer(guard(f), ...) end,
+	delay = function(t, f, ...) return rawTask.delay(t, guard(f), ...) end }
+-- fn once, when this press ends. The mouse is ONE InputObject for the whole session: a connection left on it would run again
+-- on every later click, long after the drag and even the menu are gone (2026-12-27: that was an error per click).
+local function onRelease(i, fn)
+	local c
+	c = listen(i.Changed, function()
+		if i.UserInputState ~= Enum.UserInputState.End then return end
+		c:Disconnect()
+		fn()
+	end)
+end
+
 ------------------------------------------------------------------- theme
 local ACCENT = Color3.fromHex("A8D8EA")   -- cyan
 local INK    = Color3.fromHex("0A0A0A")   -- black
 local DANGER = Color3.fromHex("C62828")   -- destructive actions only (Button{ Danger = true })
+
+-- ONE COLOUR IS THE WHOLE THEME (2026-12-27): the user picks the panel colour, the ink follows from it, and every tint
+-- is ink at some transparency -- so no pick can end in unreadable text. A mid-tone is lightened/darkened to 8:1.
+local THEMES = { "A8D8EA", "A8EAC9", "CDB8F0", "F2B8C6", "EAD8A8", "ECECEC", "1B1D21", "131A2B" }
+local INK_DARK, INK_LIGHT = Color3.fromHex("0A0A0A"), Color3.fromHex("F4F4F5")
+local function luminance(c)
+	local function f(v) return v <= 0.03928 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4 end
+	return 0.2126 * f(c.R) + 0.7152 * f(c.G) + 0.0722 * f(c.B)
+end
+local function contrast(a, b)
+	local x, y = luminance(a), luminance(b)
+	return (math.max(x, y) + 0.05) / (math.min(x, y) + 0.05)
+end
+local function palette(accent)
+	local dark = contrast(accent, INK_DARK) >= contrast(accent, INK_LIGHT)
+	local ink = dark and INK_DARK or INK_LIGHT
+	for _ = 1, 40 do
+		if contrast(accent, ink) >= 8 then break end
+		accent = accent:Lerp(dark and Color3.new(1, 1, 1) or Color3.new(0, 0, 0), 0.06)
+	end
+	-- never pure white: that is the tint of full-colour art, which a repaint must leave alone
+	if accent:ToHex() == "ffffff" then accent = Color3.fromHex("FDFDFD") end
+	return Color3.fromHex(accent:ToHex()), ink, Color3.fromHex(dark and "C62828" or "FF8A80")
+end
+-- a caller's own label colours (Dropdown Colors), pulled towards the ink until they read on this panel
+local TINTS = {}
+local function readable(c)
+	if not table.find(TINTS, c) then TINTS[#TINTS + 1] = c end
+	for _ = 1, 12 do
+		if contrast(c, ACCENT) >= 3.5 then break end
+		c = c:Lerp(INK, 0.12)
+	end
+	return c
+end
+-- every colour the library paints with, in a fixed order: a repaint maps the old list onto the new one BY VALUE, so no
+-- element has to register itself. RAW = instances whose colour is content (theme swatches).
+local RAW = {}
+local function painted()
+	local t = { ACCENT, INK, DANGER, INK:Lerp(ACCENT, 0.3), INK:Lerp(ACCENT, 0.45) }
+	for _, c in ipairs(table.clone(TINTS)) do t[#t + 1] = readable(c) end
+	return t
+end
+local function repaint(root, accent)
+	local old = painted()
+	ACCENT, INK, DANGER = palette(accent)
+	local map = {}
+	for i, c in ipairs(painted()) do
+		local k = old[i]:ToHex()
+		if not map[k] then map[k] = c end
+	end
+	local function swap(o, prop)
+		local c = map[o[prop]:ToHex()]
+		if c then o[prop] = c end
+	end
+	for _, o in ipairs(root:GetDescendants()) do
+		if RAW[o] then continue end
+		if o:IsA("GuiObject") then
+			swap(o, "BackgroundColor3")
+			if o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox") then swap(o, "TextColor3") end
+			if o:IsA("TextBox") then swap(o, "PlaceholderColor3") end
+			if o:IsA("ImageLabel") or o:IsA("ImageButton") then swap(o, "ImageColor3") end
+			if o:IsA("ScrollingFrame") then swap(o, "ScrollBarImageColor3") end
+		elseif o:IsA("UIStroke") then swap(o, "Color") end
+	end
+end
 
 -- Body ~= Archivo. Montserrat (built-in) is close and ships every weight, so we keep it.
 local BODY_FAMILY = "rbxasset://fonts/families/Montserrat.json"
@@ -75,6 +171,37 @@ local function label(parent, text, size, weight, color)
 		FontFace = bodyFont(weight), TextSize = size, TextXAlignment = Enum.TextXAlignment.Left,
 	})
 end
+-- ONE CONTROL LANGUAGE (2026-12-27): every control is a soft ink fill, CTRL_H tall, CTRL_R round, no outline; solid ink
+-- means "on" or "do it". Mixed outlines, fills and heights are what made a page of rows look unfinished.
+-- LANGUAGE (2026-12-27): callers write English; every caption goes through say(), which remembers the English source, so
+-- a language switch rewrites the labels in place -- no rebuild, nothing the user set is touched. Only what is SHOWN is
+-- translated: a dropdown still hands its callback the English option. No translation for a text = English.
+local TR, TEXTS, RELANG = nil, {}, {} -- active table | [label] = { src, caps, prop } | functions that redraw on a switch
+local function tr(t) return TR and TR[t] or t end
+-- string.upper/lower only know ASCII: these also do the Latin accents (e-acute, n-tilde, ...)
+local function caps(t)
+	return (string.gsub(string.upper(t), "\195([\160-\190])", function(c)
+		return c ~= "\183" and "\195" .. string.char(string.byte(c) - 32) or nil
+	end))
+end
+local function low(t)
+	return (string.gsub(string.lower(t), "\195([\128-\158])", function(c)
+		return c ~= "\151" and "\195" .. string.char(string.byte(c) + 32) or nil
+	end))
+end
+local function both(t) return TR and TR[t] and low(t) .. " " .. low(TR[t]) or low(t) end -- searchable in either language
+local function say(o, src, up, prop)
+	src = tostring(src or "")
+	TEXTS[o] = { src = src, caps = up, prop = prop or "Text" }
+	o[prop or "Text"] = up and caps(tr(src)) or tr(src)
+	return o
+end
+-- which language a country gets, if the caller ships it; every other country gets English
+local REGIONS = { ID = "id", TH = "th", VN = "vi", BR = "pt", PT = "pt", FR = "fr", DE = "de", AT = "de", RU = "ru", TR = "tr",
+	PL = "pl", IT = "it", JP = "ja", KR = "ko", MY = "ms", BN = "ms", PH = "tl" }
+for c in string.gmatch("ES MX AR CO PE VE CL EC GT CU BO DO HN PY SV NI CR PA UY PR", "%a+") do REGIONS[c] = "es" end
+for c in string.gmatch("SA AE EG MA DZ TN IQ JO KW LB LY OM QA SY YE BH SD PS", "%a+") do REGIONS[c] = "ar" end
+local CTRL_H, CTRL_R, CTRL_REST, CTRL_HOVER = 34, 8, 0.9, 0.83
 local TWEEN = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 -- ⭐ ONE TWEEN PER INSTANCE: cancel and destroy the one still running before starting the next.
 -- The old one-liner threw the handle away, so a mouse swept across N rows left N live Tweens racing on
@@ -130,7 +257,7 @@ local function dragTrack(token, fn)
 		if _drags[token] == nil then _dragN = _dragN + 1 end
 		_drags[token] = fn
 		if not _dragConn then
-			_dragConn = UserInputService.InputChanged:Connect(function(i)
+			_dragConn = listen(UserInputService.InputChanged, function(i)
 				if i.UserInputType ~= Enum.UserInputType.MouseMovement
 					and i.UserInputType ~= Enum.UserInputType.Touch then return end
 				for _, f in pairs(_drags) do f(i) end
@@ -153,15 +280,13 @@ local function bindDrag(handle, panel, mode, onDone)
 		local d = i.Position - startInput
 		if onDone then onDone(startVal, Vector2.new(d.X, d.Y)) end
 	end
-	handle.InputBegan:Connect(function(i)
+	listen(handle.InputBegan, function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 			startInput = i.Position
 			startVal = (mode == "resize") and Vector2.new(panel.Size.X.Offset, panel.Size.Y.Offset)
 				or Vector2.new(panel.Position.X.Offset, panel.Position.Y.Offset)
 			dragTrack(handle, move)
-			i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End then dragTrack(handle, nil) end
-			end)
+			onRelease(i, function() dragTrack(handle, nil) end)
 		end
 	end)
 end
@@ -174,12 +299,12 @@ local function microFade(btn, parts, dim)
 		local target = (hover or press) and 0 or dim
 		for _, p in ipairs(parts) do tween(p, { BackgroundTransparency = target }) end
 	end
-	btn.MouseEnter:Connect(function() hover = true; apply() end)
-	btn.MouseLeave:Connect(function() hover = false; apply() end)
-	btn.InputBegan:Connect(function(i)
+	listen(btn.MouseEnter, function() hover = true; apply() end)
+	listen(btn.MouseLeave, function() hover = false; apply() end)
+	listen(btn.InputBegan, function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then press = true; apply() end
 	end)
-	UserInputService.InputEnded:Connect(function(i)
+	listen(UserInputService.InputEnded, function(i)
 		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and press then press = false; apply() end
 	end)
 	apply()
@@ -220,7 +345,7 @@ local LUCIDE = {
 	check={16898612819,710,869},x={16898613869,869,906},["chevron-down"]={16898612819,196,918},
 	plus={16898613699,257,918},minus={16898613613,771,196},info={16898613509,612,869},
 	star={16898613777,967,147},key={16898613509,869,404},user={16898613869,661,869},users={16898613869,967,98},
-	clock={16898613044,771,661},activity={16898612629,514,771}
+	clock={16898613044,771,661},activity={16898612629,514,771},["sliders-horizontal"]={16898613777,820,355}
 }
 
 -- Accepts a Lucide name, a "rbxassetid://123" string, or a bare number. Returns nil for anything
@@ -260,43 +385,101 @@ end
 -- background, no side gutter, tighter padding. Used by Toggle's expandable settings panel, where a
 -- stack of full cards inside another card is exactly the "kaku" look the user objected to -- the
 -- panel supplies the surface, the rows just sit on it. Weak-keyed so a rebuilt page is not retained.
-local FLAT = setmetatable({}, { __mode = "k" })
+local FLAT = {}
 
 -- the row a control builder is building, for rowState below. A SINK per builder call, and only the FIRST row
 -- lands in it: ToggleGroup builds its own row and THEN its panel's rows, which must not overwrite it.
 local ROW_SINK
 
+-- RESPONSIVE STATE (2026-12-27): on a small screen (or a panel shrunk with the grip) the text keeps its size and the
+-- LAYOUT gives way instead: descriptions hide, paddings tighten, the panel narrows, a control that no longer fits
+-- wraps under its title. One window per library load, so one table is enough. Plain tables ON PURPOSE:
+-- a weak table forgets an Instance key as soon as no Lua variable holds it, even while the element is on screen (measured
+-- 2026-12-27: 200 live objects, 0 entries left after 6 s). CreateWindow clears them; destroyed rows are dropped in autofit.
+local RESP = { compact = false, narrow = false,
+	descs = {}, rows = {},
+	left = {},    -- text column -> its row's refs (addDesc only gets the column)
+	panels = {},  -- accordion page -> { row = parent row, set = open/close }
+	section = {}, -- page -> the section its next rows belong to
+	boxes = {}, -- a section's own frame -> the page it sits on
+	lists = {}, -- the list layouts that follow the page rhythm
+	heads = {}, -- section headings
+	grids = {}, -- stats strips: a narrow panel shows them two by two
+	searching = false }
+-- a row is on screen when the app wants it (api:SetVisible) AND the search, if one is running, matched it
+local function rowVis(row, r) row.Visible = r.app ~= false and (not RESP.searching or r.show == true) end
+-- above the heading: the page's own top pad when it opens the page, else the space under its divider. Below it: the list
+-- gap, topped up to the same number.
+local function respHead(h)
+	h.pad.PaddingTop = UDim.new(0, h.first and 0 or RESP.compact and 8 or 12)
+	h.pad.PaddingBottom = UDim.new(0, 2) -- 2 + gap 6 = 8 small, 2 + gap 10 = 12 large
+end
+local function respGrid(g)
+	local two = RESP.narrow and #g.cells > 2
+	g.list.Wraps = two
+	for _, d in ipairs(g.lines) do d.Visible = not two end
+	for _, c in ipairs(g.cells) do
+		c.Size = two and UDim2.new(0.5, 0, 0, 0) or UDim2.new(1 / #g.cells, -(#g.cells - 1) / #g.cells, 0, 0)
+	end
+end
+local function rowDesc(r)
+	-- on a small screen a description shows when it is asked for (the info icon), never as a side effect of opening a panel
+	if r.desc then r.desc.Visible = not RESP.compact or r.peek == true end
+	if r.info then r.info.Visible = RESP.compact end
+end
+local function respDesc(d) RESP.descs[d] = true; d.Visible = not RESP.compact end
+local function respRow(row, r)
+	local c, n = RESP.compact, RESP.narrow
+	local v, h = r.flat and 10 or 14, r.flat and 14 or 16
+	if c then v, h = r.flat and 5 or 8, r.flat and 8 or 12 end
+	r.pad.PaddingTop, r.pad.PaddingBottom = UDim.new(0, v), UDim.new(0, v)
+	r.pad.PaddingLeft, r.pad.PaddingRight = UDim.new(0, h), UDim.new(0, h)
+	r.pad.Parent.Size = UDim2.new(1, 0, 0, 34 + v * 2) -- as tall as a control: a switch row matches a dropdown row
+	local g = r.flat and 0 or (c and 12 or 24)
+	r.gutter.PaddingLeft, r.gutter.PaddingRight = UDim.new(0, g), UDim.new(0, g)
+	if r.tile then
+		r.tile.Visible = not n
+		r.tile.Size = UDim2.fromOffset(c and 34 or 40, c and 34 or 40)
+	end
+	-- flex: 1 1 <title width> + wrap. Without a basis the Fill column is 0 wide and nothing would ever wrap.
+	r.list.Wraps = n
+	r.list.Padding = UDim.new(0, n and 8 or 16)
+	-- the title's width in the language on screen, estimated (bold caps ~12px): only the wrap decision depends on it
+	local t = tr(r.title)
+	r.left.Size = UDim2.fromOffset(n and math.min((utf8.len(t) or #t) * 12 + (r.info and 24 or 0), 280) or 0, 0)
+	rowDesc(r)
+end
+
 local function makeRow(page, cfg)
 	cfg = cfg or {}
 	local flat = FLAT[page] and true or false
-	local row = new("Frame", { Parent = page, BackgroundTransparency = 1,
+	local row = new("Frame", { Parent = page, BackgroundTransparency = 1, LayoutOrder = cfg.Order or 0,
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
 	if ROW_SINK and not ROW_SINK.row then ROW_SINK.row = row end
-	pad(row, 0, flat and 0 or 24, 0, flat and 0 or 24) -- side gutter only; the page's list gap spaces the cards
+	local gutter = pad(row, 0, flat and 0 or 24, 0, flat and 0 or 24) -- side gutter only; the page's list gap spaces the cards
 	local card = new("Frame", { Parent = row, BackgroundColor3 = INK,
 		BackgroundTransparency = flat and 1 or 0.93,
 		BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
 	corner(card, 10)
 	local content = new("Frame", { Parent = card, BackgroundTransparency = 1,
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
-	pad(content, flat and 10 or 14, flat and 14 or 16, flat and 10 or 14, flat and 14 or 16)
-	hlist(content, 16).VerticalAlignment = Enum.VerticalAlignment.Center
+	local cpad = pad(content, flat and 10 or 14, flat and 14 or 16, flat and 10 or 14, flat and 14 or 16)
+	local clist = hlist(content, 16)
+	local tile
 
 	if iconProps(cfg.Icon) then
-		local tile = new("Frame", { Parent = content, LayoutOrder = 0, BackgroundColor3 = INK,
-			BackgroundTransparency = 0.88, BorderSizePixel = 0, Size = UDim2.fromOffset(52, 52) })
-		corner(tile, 10)
-		local ic = makeIcon(tile, cfg.Icon, 24, 1)
+		tile = new("Frame", { Parent = content, LayoutOrder = 0, BackgroundColor3 = INK,
+			BackgroundTransparency = 0.88, BorderSizePixel = 0, Size = UDim2.fromOffset(40, 40) })
+		corner(tile, 9)
+		local ic = makeIcon(tile, cfg.Icon, 20, 1)
+		if ic and cfg.IconMask then ic.ImageColor3 = INK end -- game art that is a white mask: inked like a glyph
 		if ic then ic.AnchorPoint = Vector2.new(0.5, 0.5); ic.Position = UDim2.fromScale(0.5, 0.5) end
 	end
 
-	-- ⭐ CLIP THE TEXT COLUMN (2026-09-22, user "nembus nih"). addDesc uses a natural-width label on
-	-- purpose — a scale-width child in a flex-Fill column resolves against 0 and wraps to nothing — so a
-	-- long desc simply grew past the column and drew OVER the control. MEASURED on the webhook row:
-	-- desc right edge 524 vs control left edge 464, a 60px overlap. Clipping cuts it at the column
-	-- boundary instead. A hard cut is not pretty; overlapping the control silently is worse.
-	local left = new("Frame", { Parent = content, BackgroundTransparency = 1, LayoutOrder = 1,
-		ClipsDescendants = true,
+	-- The text column is a BUTTON (2026-12-27): tapping a title opens a group's panel, or on a small screen shows the
+	-- hidden description. It never flips a switch -- a stray tap must not start something.
+	local left = new("TextButton", { Parent = content, BackgroundTransparency = 1, LayoutOrder = 1, Text = "",
+		AutoButtonColor = false, ClipsDescendants = true,
 		AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(0, 0, 0, 0) })
 	new("UIFlexItem", { Parent = left, FlexMode = Enum.UIFlexMode.Fill })
 	vlist(left, 5)
@@ -306,6 +489,18 @@ local function makeRow(page, cfg)
 	local tl = hlist(top, 11); tl.VerticalAlignment = Enum.VerticalAlignment.Center; tl.Wraps = true
 	local ctrl = new("Frame", { Parent = content, BackgroundTransparency = 1, LayoutOrder = 2,
 		AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.new(0, 0, 0, 0) })
+	local refs = { flat = flat, pad = cpad, gutter = gutter, list = clist, tile = tile, left = left,
+		top = top, page = page, cfg = cfg, section = RESP.section[page],
+		title = tostring(cfg.Title or ""), hint = tostring(cfg.Desc or ""), words = low(tostring(cfg.Keywords or "")) }
+	RESP.rows[row] = refs
+	RESP.left[left] = refs
+	listen(left.MouseButton1Click, function()
+		local win = RESP.win
+		if win and win._closePopup then win._closePopup(); win._openDropdown = nil; win._closePopup = nil end
+		if refs.toggle then refs.toggle()
+		elseif refs.desc and RESP.compact then refs.peek = not refs.peek; rowDesc(refs) end
+	end)
+	respRow(row, refs)
 	return row, left, top, ctrl
 end
 
@@ -314,11 +509,11 @@ local function addLabelAndBadge(top, cfg)
 	if cfg.Feature then
 		local box = new("TextLabel", { Parent = top, LayoutOrder = 1, BackgroundColor3 = INK,
 			AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0, 0),
-			Text = string.upper(cfg.Title), TextColor3 = ACCENT, FontFace = bodyFont(Enum.FontWeight.ExtraBold),
-			TextSize = 19 })
+			TextColor3 = ACCENT, FontFace = bodyFont(Enum.FontWeight.ExtraBold), TextSize = 16 })
+		say(box, cfg.Title, true)
 		pad(box, 2, 10, 3, 10); corner(box, 3)
 	else
-		local l = label(top, string.upper(cfg.Title), 19, Enum.FontWeight.ExtraBold, INK)
+		local l = say(label(top, "", 16, Enum.FontWeight.ExtraBold, INK), cfg.Title, true)
 		l.LayoutOrder = 1
 	end
 	if cfg.Badge then
@@ -335,21 +530,43 @@ end
 
 local function addDesc(left, cfg)
 	if not cfg.Desc then return end
-	local d = label(left, string.upper(cfg.Desc), 10.5, Enum.FontWeight.Medium, INK)
-	d.LayoutOrder = 2; d.TextTransparency = 0.47
-	-- ponytail: natural width, no wrap. Design descs are short one-liners; a scale-width
-	-- child inside a flex-Fill column resolves against 0 base width and wraps to nothing.
+	local d = say(label(left, "", 11, Enum.FontWeight.Medium, INK), cfg.Desc, true)
+	d.LayoutOrder = 2; d.TextTransparency = 0.3 -- 5.7:1 on the card; 0.47 was 3.5:1, under the 4.5:1 small text needs
+	-- wraps to the column instead of being cut at the control (measured 2026-12-27: resolves fine beside a flex Fill)
+	d.AutomaticSize = Enum.AutomaticSize.Y; d.Size = UDim2.new(1, 0, 0, 0); d.TextWrapped = true
+	local refs = RESP.left[left]
+	refs.desc = d
+	refs.info = new("TextButton", { Parent = refs.top, LayoutOrder = 9, Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(20, 16) })
+	local ii = makeIcon(refs.info, "info", 13)
+	ii.AnchorPoint, ii.Position, ii.ImageTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), 0.45
+	listen(refs.info.MouseButton1Click, function() refs.peek = not refs.peek; rowDesc(refs) end)
+	rowDesc(refs)
 	return d -- so a row can update its own sub-caption later (see Button's SetDesc)
 end
 
 ------------------------------------------------------------------- library core
 local NEON = {}
 NEON.__index = NEON
+function NEON.SetErrorHandler(fn) OnError.fn = fn end
 
 function NEON:CreateWindow(cfg)
 	cfg = cfg or {}
 	local gui = mountRoot()
-	local win = setmetatable({ _gui = gui, _tabs = {}, _toggleStates = {}, _openDropdown = nil,
+	-- the user's look: colour, size, menu key, menu button. Kept in its own file, applied before anything is drawn.
+	local prefs = {}
+	pcall(function()
+		local path = cfg.PrefsFile or "NEON_ui.json"
+		if isfile(path) then
+			local t = game:GetService("HttpService"):JSONDecode(readfile(path))
+			if type(t) == "table" then prefs = t end
+		end
+	end)
+	pcall(function()
+		local hex = prefs.accent or cfg.Accent
+		if hex then ACCENT, INK, DANGER = palette(Color3.fromHex(hex)) end
+	end)
+	local win = setmetatable({ _prefs = prefs, _prefsFile = cfg.PrefsFile or "NEON_ui.json", _zoom = tonumber(prefs.zoom), _gui = gui, _tabs = {}, _toggleStates = {}, _openDropdown = nil,
 		_flags = {}, _configName = cfg.ConfigName }, NEON)
 
 	local W, LIST_H = 772, 352
@@ -359,16 +576,61 @@ function NEON:CreateWindow(cfg)
 	corner(panel, 4)   -- uniform 4px corners, no black outline (soft shadow instead)
 	vlist(panel, 0)
 	win._panel = panel
+	RESP.win, RESP.searching = win, false
+	for _, t in ipairs({ RESP.rows, RESP.descs, RESP.left, RESP.panels, RESP.section, RAW, FLAT, RESP.boxes, RESP.lists, RESP.grids, RESP.heads, TEXTS, RELANG }) do table.clear(t) end -- a rebuilt menu starts clean
+	TR = nil
 	-- responsive zoom: the resize grip drives this, scaling all content (fonts, spacing, controls)
 	win._scale = new("UIScale", { Parent = panel, Scale = cfg.Scale or 1 })
-	-- auto-fit to the player's screen so it never overflows / gets cut off on mobile / small
-	-- viewports. Footprint ≈ 772×660 at the panel's (60,60) offset; stops once the user resizes.
-	local function autofit()
-		if win._userResized then return end
+	-- RESPONSIVE FIT. Big screen: uniform scale, exactly as before. Once that would push the text under 90%, switch to
+	-- the compact layout: text stays at full size, the panel narrows and the list takes the height that is left.
+	local COMPACT_AT, MIN_W, EDGE = 0.9, 380, 12
+	win._w, win._minW, win._searchW = W, 392, 210
+	local function autofit(gripping)
 		local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
-		win._scale.Scale = math.min(cfg.Scale or 1, (vp.X - 84) / 772, (vp.Y - 84) / 660)
+		if vp.X < 50 or vp.Y < 50 or not win._footer then return end
+		-- a notched phone's safe area is smaller than its viewport. AbsoluteSize lags a resize, so it is also listened to.
+		local safe = gui.AbsoluteSize
+		if safe.X > 50 and safe.Y > 50 then vp = Vector2.new(math.min(vp.X, safe.X), math.min(vp.Y, safe.Y)) end
+		local base, zoom = cfg.Scale or 1, win._zoom -- zoom = the grip's wanted width, as a factor of W
+		local fit = math.min(base, (vp.X - 84) / W, (vp.Y - 84) / 660)
+		local compact = math.min(fit, zoom or fit) < COMPACT_AT * base
+		local scale, w, listH = zoom or fit, W, LIST_H
+		if compact then
+			local room = vp.X - EDGE * 2
+			scale = math.max(base, zoom or base)
+			w = math.clamp(math.min(W * (zoom or base), room) / scale, MIN_W, W)
+			scale = math.min(scale, room / w) -- narrower than MIN_W: only now does the text shrink
+			listH = math.clamp((vp.Y - EDGE * 2) / scale - 154, 96, LIST_H) -- 154 = compact nav + status + tabs + footer
+		end
+		w = math.floor(w)
+		win._w, win._scrollMaxH = w, math.floor(listH)
+		win._minW = math.min(392, math.floor((vp.X - EDGE * 2) / scale))
+		RESP.compact, RESP.narrow = compact, compact and w < 600
+		win._scale.Scale = scale
+		for _, t in ipairs({ RESP.rows, RESP.descs, RESP.left, RESP.panels, RESP.boxes, RESP.lists, TEXTS }) do -- forget what the caller destroyed
+			for o in pairs(t) do if not o:IsDescendantOf(gui) then t[o] = nil end end
+		end
+		for d in pairs(RESP.descs) do d.Visible = not compact end
+		for row, refs in pairs(RESP.rows) do respRow(row, refs) end
+		for _, g in ipairs(RESP.grids) do respGrid(g) end
+		for _, h in ipairs(RESP.heads) do respHead(h) end
+		win:_respChrome()
+		win._bodyH = nil -- re-measured on the next expand
+		if not gripping then
+			if not win._dragged then
+				win._restorePos = compact and UDim2.fromOffset(math.max(0, math.floor((vp.X - w * scale) / 2)), EDGE)
+					or UDim2.fromOffset(60, 60)
+			elseif compact then -- a dragged panel must stay reachable after the window shrinks
+				local pos = win._restorePos
+				win._restorePos = UDim2.fromOffset(math.clamp(pos.X.Offset, 0, math.max(0, vp.X - w * scale)),
+					math.clamp(pos.Y.Offset, 0, math.max(0, vp.Y - 64)))
+			end
+		end
+		if not win._accordion then
+			panel.Size = UDim2.new(0, win._min and win._minW or w, 0, 0)
+			if not win._min and not gripping then tween(panel, { Position = win._restorePos }, TweenInfo.new(0)) end
+		end
 	end
-	autofit()
 	-- the minimised pill stays centred when the viewport or zoom changes (window resized / restored): its
 	-- spot used to be an absolute offset computed once. Drag is off while minimised, so centring is always right.
 	local function centerMin()
@@ -379,15 +641,16 @@ function NEON:CreateWindow(cfg)
 		local cam = workspace.CurrentCamera
 		local w = (cam and cam.ViewportSize.X) or 0
 		if w <= 0 then w = (panel.Parent and panel.Parent.AbsoluteSize.X) or 1280 end
-		panel.Position = UDim2.fromOffset(math.floor((w - 392 * win._scale.Scale) / 2), 20)
+		panel.Position = UDim2.fromOffset(math.floor((w - win._minW * win._scale.Scale) / 2), 20)
 	end
-	win._scale:GetPropertyChangedSignal("Scale"):Connect(centerMin)
+	listen(win._scale:GetPropertyChangedSignal("Scale"), centerMin)
 	if workspace.CurrentCamera then
-		local vpc = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+		local vpc = listen(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), function()
 			autofit()
 			centerMin()
 		end)
-		gui.Destroying:Connect(function() vpc:Disconnect() end)
+		listen(gui.Destroying, function() vpc:Disconnect() end)
+		listen(gui:GetPropertyChangedSignal("AbsoluteSize"), function() autofit(); centerMin() end)
 	end
 
 	-- soft drop shadow behind the panel (9-slice); low intensity for a gentle blur
@@ -427,7 +690,7 @@ function NEON:CreateWindow(cfg)
 	-- vertical offset, which is what made it read as a glow rather than a cast shadow. Same shape as the
 	-- dropdown menu's fix, scaled to the panel: less bleed above than below, plus a small drop.
 	local SH, SH_TOP, SH_BOT, SH_DROP = 20, 12, 30, 6
-	local uiConn = RunService.Heartbeat:Connect(function()
+	local uiConn = listen(RunService.Heartbeat, function()
 		if not panel.Parent then return end
 		local px, py = panel.Position.X.Offset, panel.Position.Y.Offset
 		local s = panel.AbsoluteSize
@@ -453,7 +716,7 @@ function NEON:CreateWindow(cfg)
 			if win._fitScroll then win._fitScroll() end
 		end
 	end)
-	gui.Destroying:Connect(function() uiConn:Disconnect() end)
+	listen(gui.Destroying, function() uiConn:Disconnect() end)
 
 	-- NAVBAR ---------------------------------------------------------------
 	local nav = new("Frame", { Parent = panel, LayoutOrder = 1, BackgroundColor3 = ACCENT,
@@ -486,6 +749,51 @@ function NEON:CreateWindow(cfg)
 	t.FontFace = bodyFont(Enum.FontWeight.Heavy)
 	titleWrap.Visible = (t.Text ~= "")
 	win._title = t
+	-- SEARCH over every tab; the matches are the REAL rows, usable in place, not copies. At rest it is only the icon (a
+	-- field sitting in the header all the time is too heavy); it slides open on a tap or Ctrl+F and folds away when empty.
+	if cfg.Search ~= false then
+		local sb = new("Frame", { Parent = nav, BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0,
+			AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(32, 32),
+			ClipsDescendants = true, Visible = not cfg.Minimized })
+		corner(sb, 6)
+		local mag = new("TextButton", { Parent = sb, BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+			Size = UDim2.fromOffset(32, 32), ZIndex = 2 })
+		local mi = makeIcon(mag, "search", 16)
+		mi.AnchorPoint = Vector2.new(0.5, 0.5); mi.Position = UDim2.fromScale(0.5, 0.5)
+		local box = new("TextBox", { Parent = sb, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 0), Visible = false,
+			Size = UDim2.new(1, -62, 1, 0), Text = "", TextColor3 = INK,
+			PlaceholderColor3 = INK:Lerp(ACCENT, 0.3), FontFace = bodyFont(Enum.FontWeight.Medium), TextSize = 12,
+			ClearTextOnFocus = false, ClipsDescendants = true, TextXAlignment = Enum.TextXAlignment.Left })
+		say(box, cfg.SearchText or "Search", false, "PlaceholderText")
+		local clear = new("TextButton", { Parent = sb, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Text = "",
+			Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(30, 32), AutoButtonColor = false, Visible = false })
+		local cx = makeIcon(clear, "x", 13)
+		cx.AnchorPoint = Vector2.new(0.5, 0.5); cx.Position = UDim2.fromScale(0.5, 0.5)
+		local isOpen = false
+		function win._openSearch(v, focus)
+			if v ~= isOpen then
+				isOpen = v
+				win._searchOpen = v
+				box.Visible, clear.Visible = v, v
+				tween(sb, { Size = UDim2.fromOffset(v and win._searchW or 32, 32), BackgroundTransparency = v and 0.92 or 1 },
+					TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out))
+			end
+			if v and focus then box:CaptureFocus() end
+		end
+		listen(mag.MouseButton1Click, function() win._openSearch(true, true) end)
+		listen(mag.MouseEnter, function() if not isOpen then tween(sb, { BackgroundTransparency = 0.9 }) end end)
+		listen(mag.MouseLeave, function() if not isOpen then tween(sb, { BackgroundTransparency = 1 }) end end)
+		listen(clear.MouseButton1Click, function() box.Text = ""; win._openSearch(false) end)
+		listen(box.FocusLost, function() if box.Text == "" then win._openSearch(false) end end)
+		local ticket = 0
+		listen(box:GetPropertyChangedSignal("Text"), function()
+			if box.Text ~= "" then win._openSearch(true) elseif not box:IsFocused() then win._openSearch(false) end
+			ticket += 1
+			local mine = ticket
+			task.delay(0.1, function() if mine == ticket and gui.Parent then win:_runSearch() end end) -- once per pause, not per key
+		end)
+		win._searchWrap, win._searchBox = sb, box
+	end
 
 	-- SESSION SUBSTRIP -----------------------------------------------------
 	local sub = new("Frame", { Parent = panel, LayoutOrder = 2, BackgroundColor3 = ACCENT,
@@ -494,8 +802,11 @@ function NEON:CreateWindow(cfg)
 		Size = UDim2.new(1, 0, 0, 1.5), Position = UDim2.fromScale(0, 0) })
 	local subBotB = new("Frame", { Parent = sub, BackgroundColor3 = INK, BorderSizePixel = 0,
 		Size = UDim2.new(1, 0, 0, 1.5), Position = UDim2.new(0, 0, 1, -1.5) })
-	local subL = new("Frame", { Parent = sub, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 20, 0.5, 0), AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0,0) })
+	-- Minimised, the whole strip opens the menu. Open, only the gear at its end is a control: the menu's own settings.
+	local stripBtn = new("TextButton", { Parent = sub, BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		Size = UDim2.fromScale(1, 1), ZIndex = 5, Visible = false })
+	local subL = new("Frame", { Parent = sub, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(20, 0), Size = UDim2.new(1, -90, 1, 0) })
 	hlist(subL, 12).VerticalAlignment = Enum.VerticalAlignment.Center
 	local avatar
 	if cfg.Avatar then   -- customizable image slot
@@ -508,24 +819,34 @@ function NEON:CreateWindow(cfg)
 	local avatarStroke = stroke(avatar, 1.5, INK); corner(avatar, 6)
 	win._avatar = avatar
 	avatar.Visible = cfg.ShowAvatar ~= false   -- ShowAvatar = false hides the "W"/image slot
-	local sesWrap = new("Frame", { Parent = subL, LayoutOrder = 2, BackgroundTransparency = 1,
-		AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0,0) })
-	hlist(sesWrap, 7).VerticalAlignment = Enum.VerticalAlignment.Center
-	local dot = new("Frame", { Parent = sesWrap, LayoutOrder = 1, BackgroundColor3 = INK, BorderSizePixel = 0,
-		Size = UDim2.fromOffset(7, 7) })
+	local sesWrap = new("Frame", { Parent = subL, LayoutOrder = 2, BackgroundTransparency = 1, Size = UDim2.new(0, 0, 1, 0) })
+	new("UIFlexItem", { Parent = sesWrap, FlexMode = Enum.UIFlexMode.Fill })
+	local dot = new("Frame", { Parent = sesWrap, BackgroundColor3 = INK, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(7, 7) })
 	tween(dot, { BackgroundTransparency = 0.7 },
 		TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true))
-	local ses = label(sesWrap, string.upper(tostring(cfg.SubTitle or "Session Active · Wanderer")), 11,
-		Enum.FontWeight.Medium, INK)
-	ses.LayoutOrder = 2
+	local ses = label(sesWrap, "", 11, Enum.FontWeight.Medium, INK)
+	ses.AutomaticSize = Enum.AutomaticSize.None -- fills the strip up to the gear and ends in "..." instead of running under it
+	ses.Position, ses.Size, ses.TextTruncate = UDim2.fromOffset(14, 0), UDim2.new(1, -14, 1, 0), Enum.TextTruncate.AtEnd
 	win._ses = ses
-	local subArrow = new("TextLabel", { Parent = sub, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -20, 0.5, 0), Size = UDim2.fromOffset(16, 16), Text = "→",
-		TextColor3 = INK, FontFace = bodyFont(), TextSize = 16 })
+	win:SetSubTitle(cfg.SubTitle or "Session Active · Wanderer")
+	local gear = new("TextButton", { Parent = sub, BackgroundColor3 = INK, BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 60, 1, 0), ZIndex = 6,
+		Visible = cfg.Settings ~= false })
+	local gi = makeIcon(gear, "sliders-horizontal", 16)
+	gi.AnchorPoint = Vector2.new(0.5, 0.5); gi.Position = UDim2.fromScale(0.5, 0.5)
+	local subArrow = makeIcon(sub, "chevron-down", 16)
+	subArrow.AnchorPoint = Vector2.new(1, 0.5); subArrow.Position = UDim2.new(1, -22, 0.5, 0); subArrow.Visible = false
+	win._subL, win._subArrow, win._stripBtn, win._gear, win._gearIcon = subL, subArrow, stripBtn, gear, gi
+	win._gearOn = cfg.Settings ~= false
+	listen(stripBtn.MouseButton1Click, function() if win._min then win:_toggleMin() end end)
+	listen(gear.MouseButton1Click, function() win:_toggleSettings() end)
+	listen(gear.MouseEnter, function() win._gearHover = true; win:_gearStyle() end)
+	listen(gear.MouseLeave, function() win._gearHover = false; win:_gearStyle() end)
 	-- refs for the minimise animation: navbar shrinks, substrip inverts to ink bg / aqua ink
 	win._nav, win._navL, win._sub = nav, navL, sub
 	win._subBorders = { subTopB, subBotB }
-	win._subInkText = { ses, subArrow }
+	win._subInkText = { ses }
 	if avatar:IsA("TextLabel") then table.insert(win._subInkText, avatar) end
 	win._subInkFill = { dot }
 	win._avatarStroke = avatarStroke
@@ -551,8 +872,9 @@ function NEON:CreateWindow(cfg)
 		Size = UDim2.new(1, 0, 0, 1.5), Position = UDim2.new(0, 0, 1, -1.5) })
 	-- leave the bottom 1.5px free so the tab buttons don't cover the border line
 	local tabsRow = new("Frame", { Parent = tabBar, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, -1.5) })
-	hlist(tabsRow, 0)
-	win._tabBar = tabsRow
+	-- the block marking the open tab SLIDES between tabs; the tabs themselves are placed by _layoutTabs
+	local tabMark = new("Frame", { Parent = tabsRow, BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0 })
+	win._tabBar, win._tabStrip, win._tabMark = tabsRow, tabBar, tabMark
 
 	-- ⭐ PAGE HEADER, OPT-IN PER TAB (2026-09-22, user "header tetep ada untuk config"). Removed
 	-- wholesale on 2026-09-21 because it restated the highlighted tab button on every page and ate
@@ -602,14 +924,19 @@ function NEON:CreateWindow(cfg)
 	-- Frame height = min(content, max): a short tab hugs its content (no empty gap above the
 	-- footer); a tall tab caps at max and scrolls. ScrollingFrame's own AutomaticSize ignores
 	-- UISizeConstraint, so we size the frame from the layout's content size ourselves.
+	-- what a search with no match shows
+	win._empty = new("TextLabel", { Parent = scroll, LayoutOrder = 9999, BackgroundTransparency = 1, Visible = false,
+		Size = UDim2.new(1, 0, 0, 96), Text = "", TextColor3 = INK, TextTransparency = 0.25, TextWrapped = true,
+		FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 13 })
 	local function fitScroll()
 		-- AbsoluteContentSize is screen pixels (scaled by the panel UIScale); scroll.Size.Offset is
 		-- LOCAL/unscaled. De-scale it, else the frame is over-sized after a zoom and leaves a gap
 		-- above the footer when a short tab follows a tall one.
 		local contentH = scrollLayout.AbsoluteContentSize.Y / math.max(win._scale.Scale, 0.01)
-		scroll.Size = UDim2.new(1, 0, 0, math.min(contentH, win._scrollMaxH))
+		-- _holdH: while searching the panel keeps the height it had, so it does not jump with every letter
+		scroll.Size = UDim2.new(1, 0, 0, math.min(math.max(contentH, win._holdH or 0), win._scrollMaxH))
 	end
-	scrollLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(fitScroll)
+	listen(scrollLayout:GetPropertyChangedSignal("AbsoluteContentSize"), fitScroll)
 	win._fitScroll = fitScroll
 	task.defer(fitScroll)
 
@@ -621,7 +948,7 @@ function NEON:CreateWindow(cfg)
 		Size = UDim2.new(1, 0, 0, 1.5), Position = UDim2.fromScale(0, 0) })
 	local footerText = cfg.Footer or ("BUILD " .. (cfg.Build or "1.0") .. " · STANDALONE")
 	local fL = label(footer, tostring(footerText), 10, Enum.FontWeight.Medium, INK)
-	fL.AnchorPoint = Vector2.new(0, 0.5); fL.Position = UDim2.new(0, 24, 0.5, 0); fL.TextTransparency = 0.53
+	fL.AnchorPoint = Vector2.new(0, 0.5); fL.Position = UDim2.new(0, 24, 0.5, 0); fL.TextTransparency = 0.35
 	win._footer, win._footerL = footer, fL
 	-- keyboard hint removed; only shows a right-side footer if you explicitly pass FooterRight
 	if cfg.FooterRight then
@@ -634,12 +961,12 @@ function NEON:CreateWindow(cfg)
 	bindDrag(nav, panel, "move", function(startPos, d)
 		if win._min then return end
 		panel.Position = UDim2.fromOffset(startPos.X + d.X, startPos.Y + d.Y)
-		win._restorePos = panel.Position
+		win._restorePos = panel.Position; win._dragged = true
 	end)
 	bindDrag(moveH, panel, "move", function(startPos, d)
 		if win._min then return end
 		panel.Position = UDim2.fromOffset(startPos.X + d.X, startPos.Y + d.Y)
-		win._restorePos = panel.Position
+		win._restorePos = panel.Position; win._dragged = true
 	end)
 	-- Resize: capture the LIVE width + list height at grab time. Using the constant LIST_H as
 	-- the baseline made a second drag snap the list back to 352 (the "footer expands" jump).
@@ -647,24 +974,76 @@ function NEON:CreateWindow(cfg)
 		local startInput, startScale
 		local function move(i)
 			local d = i.Position - startInput
-			win._scale.Scale = math.clamp(startScale + (d.X + d.Y) / 1500, 0.6, 1.8)  -- uniform responsive zoom
+			win._zoom = math.clamp(startScale + (d.X + d.Y) / 1500, 0.6, 1.8) -- zooms; under 0.9 it narrows instead
+			autofit(true)
 		end
-		resizeH.InputBegan:Connect(function(i)
+		listen(resizeH.InputBegan, function(i)
 			if win._min then return end
 			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-				startInput = i.Position; startScale = win._scale.Scale; win._userResized = true
+				startInput = i.Position; startScale = win._scale.Scale * win._w / W
 				dragTrack(resizeH, move)
-				i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then dragTrack(resizeH, nil) end end)
+				onRelease(i, function()
+					dragTrack(resizeH, nil)
+					if not win._zoom then return end -- pressed without dragging: still on automatic size
+					win._zoom = math.floor(win._zoom * 20 + 0.5) / 20 -- the Size row's steps
+					autofit(true)
+					win:_pref("zoom", win._zoom)
+					if win._sizeRow then win._sizeRow:Set(math.floor(win._zoom * 100 + 0.5)) end
+				end)
 			end
 		end)
 	end
-	burger.MouseButton1Click:Connect(function() win:_toggleMin() end)
+	listen(burger.MouseButton1Click, function()
+		if win._useFab then win:SetOpen(false) else win:_toggleMin() end
+	end)
+
+	-- MENU BUTTON: what the closed menu becomes when the user prefers it over the pill. Drag to place, tap to open.
+	local fab = new("TextButton", { Parent = gui, ZIndex = 46, Visible = false, Text = "", AutoButtonColor = false,
+		BackgroundColor3 = INK, BorderSizePixel = 0, Size = UDim2.fromOffset(48, 48) })
+	corner(fab, 14); stroke(fab, 1.5, ACCENT, 0.4)
+	if cfg.Icon then
+		local fi = makeIcon(fab, cfg.Icon, 28)
+		if fi then fi.AnchorPoint = Vector2.new(0.5, 0.5); fi.Position = UDim2.fromScale(0.5, 0.5) end
+	else
+		new("TextLabel", { Parent = fab, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), TextColor3 = ACCENT,
+			Text = string.upper(string.sub(tostring(cfg.Title or "N"), 1, 1)), FontFace = bodyFont(Enum.FontWeight.Heavy), TextSize = 24 })
+	end
+	win._fab, win._useFab = fab, prefs.button == true or (prefs.button == nil and cfg.MenuButton == true)
+	function win._placeFab(x, y)
+		local safe = gui.AbsoluteSize
+		x = math.clamp(x or (tonumber(prefs.bx) or 0) * safe.X, 8, math.max(8, safe.X - 56))
+		y = math.clamp(y or (tonumber(prefs.by) or 0.3) * safe.Y, 8, math.max(8, safe.Y - 56))
+		fab.Position = UDim2.fromOffset(x, y)
+		return x / math.max(safe.X, 1), y / math.max(safe.Y, 1)
+	end
+	listen(fab.InputBegan, function(i)
+		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+		local from, at, moved = i.Position, fab.Position, false
+		dragTrack(fab, function(m)
+			local d = m.Position - from
+			if not moved and math.abs(d.X) + math.abs(d.Y) < 8 then return end -- a shaky tap is still a tap
+			moved = true
+			prefs.bx, prefs.by = win._placeFab(at.X.Offset + d.X, at.Y.Offset + d.Y)
+		end)
+		onRelease(i, function()
+			dragTrack(fab, nil)
+			if moved then win:_pref("bx", prefs.bx) else win:SetOpen(true) end
+		end)
+	end)
+	listen(gui:GetPropertyChangedSignal("AbsoluteSize"), function() win._placeFab() end)
 
 	-- toggle-menu hotkey
 	win._key = cfg.ToggleKey or Enum.KeyCode.F4
-	UserInputService.InputBegan:Connect(function(i, gpe)
-		if gpe then return end
+	pcall(function() if prefs.key then win._key = Enum.KeyCode[prefs.key] end end)
+	listen(UserInputService.InputBegan, function(i, gpe)
+		if gpe or win._capturing then return end -- _capturing: a Keybind row is listening, this press is for it
+		if i.KeyCode == Enum.KeyCode.F and win._searchBox and panel.Visible and not win._min
+			and UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+			task.defer(win._openSearch, true, true) -- deferred, or the F itself is typed into the box
+			return
+		end
 		if i.KeyCode == win._key then
+			if win._useFab then win:SetOpen(not win:IsOpen()); return end
 			panel.Visible = not panel.Visible
 			if not panel.Visible and win._closePopup then win._closePopup(); win._openDropdown = nil; win._closePopup = nil end
 		end
@@ -672,16 +1051,34 @@ function NEON:CreateWindow(cfg)
 
 	-- initial state (Minimized = true starts collapsed) + slide-down entry with ease-out --------
 	win._restorePos = UDim2.fromOffset(60, 60)   -- where the maximized panel rests
+	win._autofit = autofit
+	-- LANGUAGE: the user's pick, else the player's region, else English. The region is a web call: the menu opens with
+	-- last time's answer and switches in place if a new one comes back.
+	win._strings, win._languages, win._langRows = cfg.Strings, cfg.Languages, {}
+	if cfg.Strings then
+		win._lang, win._autoLang = prefs.lang or "auto", prefs.region or "en"
+		win:_applyLanguage()
+		task.spawn(function()
+			local ok, region = pcall(function() return game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(Players.LocalPlayer) end)
+			if not ok or type(region) ~= "string" or not gui.Parent then return end
+			local lang = REGIONS[region]
+			win._autoLang = lang and cfg.Strings[lang] and lang or "en"
+			if prefs.region ~= win._autoLang then win:_pref("region", win._autoLang) end
+			win:_applyLanguage()
+		end)
+	end
+	autofit() -- every part exists now
 	local restPos = win._restorePos
 	if cfg.Minimized then
 		win._min = true
 		body.Visible = false
 		body.AutomaticSize = Enum.AutomaticSize.None
 		body.Size = UDim2.new(1, 0, 0, 0)
-		panel.Size = UDim2.new(0, 392, 0, 0)
+		panel.Size = UDim2.new(0, win._minW, 0, 0)
 		win:_setMinStyle(true, TweenInfo.new(0))   -- apply minimized styling instantly
+		if win._useFab then panel.Visible = false; win._placeFab(); fab.Visible = true end
 		local vpx = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.X) or 1280
-		restPos = UDim2.fromOffset(math.floor((vpx - 392 * win._scale.Scale) / 2), 20)   -- the on-screen (scaled) width
+		restPos = UDim2.fromOffset(math.floor((vpx - win._minW * win._scale.Scale) / 2), 20)   -- the on-screen (scaled) width
 	end
 	panel.Position = UDim2.fromOffset(restPos.X.Offset, restPos.Y.Offset - 64)   -- start above the rest spot
 	tween(panel, { Position = restPos }, TweenInfo.new(0.55, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
@@ -689,12 +1086,83 @@ function NEON:CreateWindow(cfg)
 	return win
 end
 
+-- the window parts that are not rows: bar heights, tabs, page rhythm
+function NEON:_respChrome()
+	local c = RESP.compact
+	if not self._min then
+		self._nav.Size = UDim2.new(1, 0, 0, c and 48 or 64)
+		self._navL.Position = UDim2.new(0, c and 20 or 36, 0.5, 0)
+		self._sub.Size = UDim2.new(1, 0, 0, c and 36 or 48)
+	end
+	self._tabStrip.Size = UDim2.new(1, 0, 0, c and 40 or 46)
+	if self._searchWrap then
+		local used = self._navL.Position.X.Offset + self._navL.AbsoluteSize.X / math.max(self._scale.Scale, 0.01)
+		self._searchW = math.clamp(self._w - used - 30, 90, 210)
+		if self._searchOpen then self._searchWrap.Size = UDim2.fromOffset(self._searchW, 32) end
+	end
+	self._footer.Size = UDim2.new(1, 0, 0, c and 30 or 48)
+	local function rhythm(tb)
+		tb._list.Padding = UDim.new(0, c and 6 or 10)
+		tb._pad.PaddingTop, tb._pad.PaddingBottom = UDim.new(0, c and 8 or 12), UDim.new(0, c and 8 or 12)
+	end
+	if self._setTab then rhythm(self._setTab) end
+	for l in pairs(RESP.lists) do l.Padding = UDim.new(0, c and 6 or 10) end
+	for _, tb in ipairs(self._tabs) do
+		rhythm(tb)
+	end
+	self:_layoutTabs(true)
+	if self._activeTab then self:_showHeader() end
+end
+
+-- TABS NEVER GET SQUEEZED (2026-12-27). While every name fits, they share the row evenly. Once one would not, only the
+-- open tab keeps its name and the rest fold to their icons -- so a new tab costs an icon's width, not everyone's.
+function NEON:_layoutTabs(instant)
+	local n = #self._tabs
+	if n == 0 then return end
+	local w, need = self._w, 0
+	local function natural(tb) local t = tr(tb._title); return (utf8.len(t) or #t) * 8 + (tb._icon and 22 or 0) + 18 end -- bold caps at 12px, about 8px each
+	for _, tb in ipairs(self._tabs) do need = math.max(need, natural(tb)) end
+	local fold = w / n < need
+	local open = not RESP.searching and table.find(self._tabs, self._activeTab) and self._activeTab or nil
+	local openW = open and fold and math.min(natural(open) + 18, w - (n - 1) * 34) or 0
+	local rest = (w - openW) / (openW > 0 and n - 1 or n)
+	local ti = TweenInfo.new(instant and 0 or 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local x = 0
+	for _, tb in ipairs(self._tabs) do
+		local tw = (tb == open and openW > 0) and openW or rest
+		local place = { Position = UDim2.fromOffset(math.floor(x + 0.5), 0),
+			Size = UDim2.new(0, math.floor(x + tw + 0.5) - math.floor(x + 0.5), 1, 0) }
+		tween(tb._btn, place, ti)
+		if tb == open then
+			-- coming from "nothing open" it appears in place instead of flying in from the last tab
+			if self._tabMark.BackgroundTransparency > 0.5 then self._tabMark.Position, self._tabMark.Size = place.Position, place.Size end
+			place.BackgroundTransparency = 0
+			tween(self._tabMark, place, ti)
+		end
+		-- a tab without an icon keeps its first letters when folded
+		tb._lbl.Visible = not fold or tb == open or not tb._icon
+		tb._lbl.Text = (fold and tb ~= open and not tb._icon) and string.upper(string.sub(tb._title, 1, 3)) or caps(tr(tb._title))
+		x += tw
+	end
+	if not open then tween(self._tabMark, { BackgroundTransparency = 1 }, ti) end
+	self._tabFold = fold
+end
+function NEON:_showHeader()
+	local want = self._activeTab._header == true and not RESP.compact and not RESP.searching
+	if self._header then self._header.Visible = want end
+	if self._headerBar then self._headerBar.Visible = want end
+end
+
 function NEON:_setMinStyle(min, ti)
+	if self._searchWrap then self._searchWrap.Visible = not min end
+	local c = RESP.compact
 	local ink = min and ACCENT or INK   -- substrip text/fill flips ink <-> aqua
-	tween(self._nav, { Size = UDim2.new(1, 0, 0, min and 48 or 64) }, ti)          -- title padding shrinks
-	tween(self._navL, { Position = UDim2.new(0, min and 22 or 36, 0.5, 0) }, ti)
+	tween(self._nav, { Size = UDim2.new(1, 0, 0, (min or c) and 48 or 64) }, ti)          -- title padding shrinks
+	tween(self._navL, { Position = UDim2.new(0, min and 22 or c and 20 or 36, 0.5, 0) }, ti)
+	self._stripBtn.Visible, self._subArrow.Visible, self._gear.Visible = min, min, self._gearOn and not min
+	tween(self._subArrow, { ImageColor3 = ink }, ti)
 	tween(self._sub, { BackgroundColor3 = min and INK or ACCENT,
-		Size = UDim2.new(1, 0, 0, min and 40 or 48) }, ti)                         -- substrip inverts colour
+		Size = UDim2.new(1, 0, 0, min and 40 or c and 36 or 48) }, ti)                         -- substrip inverts colour
 	for _, b in ipairs(self._subBorders) do tween(b, { BackgroundTransparency = min and 1 or 0 }, ti) end
 	for _, e in ipairs(self._subInkText) do tween(e, { TextColor3 = ink }, ti) end
 	for _, e in ipairs(self._subInkFill) do tween(e, { BackgroundColor3 = ink }, ti) end
@@ -716,7 +1184,7 @@ function NEON:_toggleMin()
 		body.ClipsDescendants = true
 		body.Size = UDim2.new(1, 0, 0, self._bodyH)
 		tween(body, { Size = UDim2.new(1, 0, 0, 0) }, EASE)
-		local w = 392
+		local w = self._minW
 		self._restorePos = self._restorePos or panel.Position
 		local dispW = w * self._scale.Scale   -- centred using the on-screen (scaled) width
 		tween(panel, { Size = UDim2.new(0, w, 0, 0),
@@ -736,7 +1204,7 @@ function NEON:_toggleMin()
 		body.Visible = true
 		self._bodyH = targetH
 		tween(body, { Size = UDim2.new(1, 0, 0, targetH) }, EASE)  -- accordion open
-		tween(panel, { Size = UDim2.new(0, 772, 0, 0), Position = self._restorePos }, EASE)
+		tween(panel, { Size = UDim2.new(0, self._w, 0, 0), Position = self._restorePos }, EASE)
 		task.delay(DUR, function()
 			if not self._min then body.AutomaticSize = Enum.AutomaticSize.Y; body.Size = UDim2.new(1, 0, 0, 0); body.ClipsDescendants = false end
 			self._accordion = false
@@ -751,22 +1219,280 @@ function NEON:_refreshCount()
 	self._countLbl.Text = "✳ " .. n .. " ACTIVE"
 end
 
+-- Which rows match: every word must appear, and at least one of them in the row's own text or its section title.
+-- A tab name only narrows ("fishing webhook"), otherwise typing "fish" would list the whole Fishing tab.
+-- Dropdown options count only when nothing else matched ("omega" finds the vehicle picker).
+local function searchMatch(words, r, tabTitle, withOptions)
+	local own = both(r.title) .. " " .. both(r.hint) .. " " .. r.words
+	if r.section then own = own .. " " .. both(r.section.title) end
+	if withOptions and type(r.cfg.Options) == "table" then
+		for _, o in ipairs(r.cfg.Options) do own = own .. " " .. both(tostring(o)) end
+	end
+	local any = false
+	for _, w in ipairs(words) do
+		if string.find(own, w, 1, true) then any = true
+		elseif not string.find(tabTitle, w, 1, true) then return false end
+	end
+	return any
+end
+
+function NEON:_closeAnyPopup()
+	if self._closePopup then self._closePopup() end
+	self._openDropdown, self._closePopup = nil, nil
+end
+
+function NEON:_runSearch()
+	local words = {}
+	for w in string.gmatch(low(self._searchBox.Text), "%S+") do words[#words + 1] = w end
+	if #words == 0 then
+		if RESP.searching then self:_endSearch(); self:_selectTab(self._activeTab) end
+		return
+	end
+	self:_closeAnyPopup()
+	if not RESP.searching then
+		RESP.searching = true
+		if self._activeTab then self._activeTab._y = self._scroll.CanvasPosition.Y end
+		self._holdH = self._scroll.Size.Y.Offset
+		self._hid, self._opened = {}, {}
+	end
+	local pages, tabOf = self:_pages(), {}
+	self:_gearStyle()
+	for _, tb in ipairs(pages) do tabOf[tb._page] = tb end
+	-- a row inside a group's panel belongs to that group's row, and so on up to the tab's page
+	local function pageOf(r) local p = r.page; while RESP.boxes[p] do p = RESP.boxes[p] end return p end -- out of its section
+	local function parentOf(r) local p = RESP.panels[pageOf(r)]; return p and p.row and RESP.rows[p.row], p end
+	local function rootTab(r)
+		local up = parentOf(r)
+		while up do r = up; up = parentOf(r) end
+		return tabOf[pageOf(r)]
+	end
+	local live, n = {}, 0
+	for row, r in pairs(RESP.rows) do
+		if row.Parent then live[row] = r; r.tab = rootTab(r) end
+	end
+	local function pass(withOptions)
+		n = 0
+		for _, r in pairs(live) do
+			r.hit, r.path = false, false
+			local up, on = r, r.tab ~= nil
+			while up and on do on = up.app ~= false; up = parentOf(up) end -- hidden by the app, itself or its group
+			if on and searchMatch(words, r, both(r.tab._title), withOptions) then r.hit = true; n += 1 end
+		end
+	end
+	pass(false)
+	if n == 0 then pass(true) end
+	for _, r in pairs(live) do
+		if r.hit then
+			local up = parentOf(r)
+			while up do up.path = true; up = parentOf(up) end
+		end
+	end
+	local tabHit, secHit = {}, {}
+	for row, r in pairs(live) do
+		r.show = r.hit or r.path
+		local up = parentOf(r)
+		while up and not r.show do r.show = up.hit; up = parentOf(up) end -- the group itself matched: all of its rows
+		rowVis(row, r)
+		if r.show and r.tab then
+			tabHit[r.tab] = true
+			if r.section then secHit[r.section.frame] = true end
+		end
+	end
+	-- a match inside a closed panel: open it (and close it again when the search ends)
+	for page, p in pairs(RESP.panels) do
+		local r = page.Parent and p.row and live[p.row]
+		if r then
+			if r.path and not p.isOpen() then p.set(true); self._opened[p] = true
+			elseif not r.path and p.isOpen() and self._opened[p] then p.set(false); self._opened[p] = nil end
+		end
+	end
+	for _, tb in ipairs(pages) do
+		if not tb._cap then
+			-- the tab's name over its matches; tapping it goes to that tab, at the first match
+			local cap = new("TextButton", { Parent = tb._page, LayoutOrder = -1, Text = "", AutoButtonColor = false,
+				BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 24) })
+			pad(cap, 0, 24, 0, 24); hlist(cap, 8)
+			local cl = say(label(cap, "", 12, Enum.FontWeight.ExtraBold, INK), tb._title, true); cl.LayoutOrder = 1
+			local ca = label(cap, "→", 14, Enum.FontWeight.Bold, INK); ca.LayoutOrder = 2
+			listen(cap.MouseButton1Click, function() self:_openFromSearch(tb) end)
+			tb._cap = cap
+		end
+		tb._cap.Visible = true
+		tb._page.Visible = tabHit[tb] == true
+		-- strips and headings are not rows: a heading stays with its matches, the rest steps aside
+		for _, c in ipairs(tb._page:GetChildren()) do
+			if c:IsA("GuiObject") and c ~= tb._cap and not RESP.rows[c] then
+				if self._hid[c] == nil then self._hid[c] = c.Visible end
+				c.Visible = self._hid[c] and secHit[c] == true
+			end
+		end
+		if tb._refresh then tb._refresh() end
+	end
+	self:_layoutTabs()
+	self._empty.Visible = n == 0
+	self._empty.Text = tr("Nothing found for") .. " \"" .. self._searchBox.Text .. "\""
+	self._scroll.CanvasPosition = Vector2.zero
+	self:_showHeader()
+	if self._fitScroll then task.defer(self._fitScroll) end
+end
+
+-- put everything back the way it was; the caller selects a tab afterwards
+function NEON:_endSearch()
+	RESP.searching = false
+	self._holdH = nil
+	for row, r in pairs(RESP.rows) do r.show = nil; if row.Parent then rowVis(row, r) end end
+	for c, was in pairs(self._hid or {}) do if c.Parent then c.Visible = was end end
+	for p in pairs(self._opened or {}) do p.set(false) end
+	for _, tb in ipairs(self:_pages()) do if tb._cap then tb._cap.Visible = false end end
+	self._hid, self._opened, self._empty.Visible = nil, nil, false
+	if self._searchBox.Text ~= "" then self._searchBox.Text = "" end
+end
+
+function NEON:_openFromSearch(tab)
+	local first
+	for row, r in pairs(RESP.rows) do
+		if r.tab == tab and r.show and not RESP.panels[r.page] and (not first or row.AbsolutePosition.Y < first.AbsolutePosition.Y) then first = row end
+	end
+	if tab == self._setTab and self._activeTab ~= tab then self._prevTab = self._activeTab end
+	self:_selectTab(tab)
+	if not first then return end
+	task.delay(0.1, function() -- after the full tab has laid out
+		if self._activeTab ~= tab or RESP.searching or not first.Parent then return end
+		local s = self._scroll
+		s.CanvasPosition = Vector2.new(0, math.max(0, s.CanvasPosition.Y + first.AbsolutePosition.Y - s.AbsolutePosition.Y - 8))
+	end)
+end
+
+-- MENU SETTINGS: a page of its own behind the gear, not a tab. The same gear, or any tab, leaves it.
+function NEON:_buildSettings()
+	if not self._setTab then
+		local page = new("Frame", { Parent = self._scroll, BackgroundTransparency = 1, Visible = false,
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
+		local pp, pl = pad(page, 12, 0, 12, 0), vlist(page, 10)
+		self._setTab = setmetatable({ _win = self, _page = page, _title = "Menu Settings", _pad = pp, _list = pl }, NEON._TabClass)
+		self._setTab:_menuSettings()
+		self:_respChrome()
+	end
+end
+-- every page a search looks through: the tabs, and the menu's own settings
+function NEON:_pages()
+	local t = table.clone(self._tabs)
+	if self._gearOn then self:_buildSettings(); t[#t + 1] = self._setTab end
+	return t
+end
+function NEON:_toggleSettings()
+	self:_buildSettings()
+	if self._activeTab == self._setTab and not RESP.searching then self:_selectTab(self._prevTab)
+	else
+		if self._activeTab ~= self._setTab then self._prevTab = self._activeTab end
+		self:_selectTab(self._setTab)
+	end
+end
+function NEON:_gearStyle()
+	local open = self._setTab ~= nil and self._activeTab == self._setTab and not RESP.searching
+	tween(self._gear, { BackgroundTransparency = open and 0 or self._gearHover and 0.9 or 1 })
+	tween(self._gearIcon, { ImageColor3 = open and ACCENT or INK })
+end
+
+-- LOOK ------------------------------------------------------------------------
+function NEON:_pref(key, value)
+	self._prefs[key] = value
+	if self._prefSaving then return end
+	self._prefSaving = true
+	task.delay(0.6, function() -- one write per burst (a colour drag changes it 20 times a second)
+		self._prefSaving = false
+		pcall(function()
+			local dir = string.match(self._prefsFile, "^(.*)/[^/]+$")
+			if dir and not isfolder(dir) then makefolder(dir) end
+			writefile(self._prefsFile, game:GetService("HttpService"):JSONEncode(self._prefs))
+		end)
+	end)
+end
+-- accent: Color3 or "RRGGBB". Repaints everything live; the ink is worked out from it.
+function NEON:SetAccent(accent)
+	if type(accent) == "string" then accent = Color3.fromHex(accent) end
+	repaint(self._gui, accent)
+	for _, tb in ipairs(self._tabs) do if tb._refresh then tb._refresh() end end
+	self:_pref("accent", accent:ToHex())
+end
+function NEON:SetSize(factor) -- 1 = automatic
+	self._zoom = factor ~= 1 and math.clamp(factor, 0.6, 1.8) or nil
+	self._autofit()
+	self:_pref("zoom", self._zoom)
+end
+-- "auto" or a language code. The caller ships CreateWindow{ Strings = { id = {...} }, Languages = { { "en", "English" }, ... } }.
+function NEON:SetLanguage(code)
+	self._lang = code
+	self:_pref("lang", code)
+	self:_applyLanguage()
+	for _, sync in ipairs(self._langRows) do sync() end
+end
+function NEON:_applyLanguage()
+	local code = self._lang == "auto" and self._autoLang or self._lang
+	local want = self._strings and self._strings[code] or nil
+	if want == TR then return end
+	TR = want
+	for o, t in pairs(TEXTS) do
+		if o:IsDescendantOf(self._gui) then o[t.prop] = t.caps and caps(tr(t.src)) or tr(t.src) else TEXTS[o] = nil end
+	end
+	for _, f in ipairs(RELANG) do f() end
+	for row, refs in pairs(RESP.rows) do respRow(row, refs) end
+	self:_nameTab()
+	self:_layoutTabs(true)
+end
+function NEON:SetToggleKey(key) self._key = key; self:_pref("key", key.Name) end
+-- true: the closed menu is one small draggable button; false: it is the status pill
+function NEON:SetMenuButton(on) self._useFab = on and true or false; self:_pref("button", self._useFab) end
+-- for rows a caller draws itself: the colours of the moment (a later theme change repaints what was made from them), and
+-- captions that follow the language like the library's own
+function NEON:Palette() return INK, ACCENT, INK:Lerp(ACCENT, 0.45), DANGER end
+function NEON:Say(label, text, upper) return say(label, text, upper) end
+function NEON:Tr(text) return tr(text) end
+function NEON:IsOpen() return self._panel.Visible and not self._min end
+function NEON:SetOpen(open)
+	if self._closePopup then self:_closeAnyPopup() end
+	if open then
+		self._fab.Visible = false
+		self._panel.Visible = true
+		if self._min and not self._accordion then self:_toggleMin() end
+	elseif self._useFab then
+		self._panel.Visible = false
+		self._placeFab()
+		self._fab.Visible = true
+	elseif not self._min then self:_toggleMin() end
+end
+
+function NEON:_nameTab() -- the opt-in page header
+	local t = self._activeTab and caps(tr(self._activeTab._title)) or ""
+	if self._bigTitle then self._bigTitle.Text = t end
+	if self._catLbl then self._catLbl.Text = "CATEGORY — " .. t end
+end
+
 function NEON:_selectTab(tab)
+	if RESP.searching then self:_endSearch()
+	elseif self._activeTab then self._activeTab._y = self._scroll.CanvasPosition.Y end
 	self._activeTab = tab
 	if self._openDropdown then
 		if self._closePopup then self._closePopup() else self._openDropdown.Visible = false end
 		self._openDropdown = nil; self._closePopup = nil
 	end
+	if self._setTab then self._setTab._page.Visible = self._setTab == tab end
+	self:_gearStyle()
+	self:_layoutTabs()
 	for _, tb in ipairs(self._tabs) do
 		tb._page.Visible = (tb == tab)
 		if tb._refresh then tb._refresh() end
 	end
-	local wantHeader = tab._header == true
-	if self._header then self._header.Visible = wantHeader end
-	if self._headerBar then self._headerBar.Visible = wantHeader end
-	if self._bigTitle then self._bigTitle.Text = string.upper(tab._title) end
-	if self._catLbl then self._catLbl.Text = "CATEGORY — " .. string.upper(tab._title) end
+	self:_showHeader()
+	self:_nameTab()
 	if self._fitScroll then task.defer(self._fitScroll) end
+	-- each tab keeps its own scroll position; they share one frame, so a new tab used to open mid-list
+	self._scroll.CanvasPosition = Vector2.zero
+	if (tab._y or 0) > 0 then
+		task.delay(0.05, function()
+			if self._activeTab == tab and not RESP.searching then self._scroll.CanvasPosition = Vector2.new(0, tab._y) end
+		end)
+	end
 end
 
 -- Runtime customisation ------------------------------------------------------
@@ -822,8 +1548,10 @@ function NEON:_dirty()
 end
 
 ------------------------------------------------------------------- Tab
+local tooltip -- defined with the controls below
 local Tab = {}
 Tab.__index = Tab
+NEON._TabClass = Tab -- the settings page is a Tab without a button
 
 function NEON:CreateTab(cfg)
 	cfg = cfg or {}
@@ -841,55 +1569,36 @@ function NEON:CreateTab(cfg)
 	--   page 12 + Section 15 = 27   page 12 + Stats 14 = 26   page 12 + row 0 = 12
 	-- Now nothing else contributes vertical space: 12 above the first element, 10 between every pair,
 	-- 12 below the last. If you add a top-level element, give it NO vertical padding.
-	pad(page, 12, 0, 12, 0)
-	vlist(page, 10)
-	local btn = new("TextButton", { Parent = win._tabBar, BackgroundColor3 = ACCENT, BorderSizePixel = 0,
-		Text = "", Size = UDim2.new(1, 0, 1, 0), AutoButtonColor = false })
-	-- visible divider between tabs so 5 buttons read as 5 buttons (not one cyan bar)
-	new("Frame", { Parent = btn, BackgroundColor3 = INK, BackgroundTransparency = 0.6, BorderSizePixel = 0,
-		Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, -1, 0, 0) })
-	-- ⭐ optional icon left of the tab title. With one, the pair is centred inside an auto-width
-	-- row; without one the label keeps filling the button exactly as before.
-	local lbl, tabIcon
-	if iconProps(cfg.Icon) then
-		local wrap = new("Frame", { Parent = btn, BackgroundTransparency = 1,
-			AutomaticSize = Enum.AutomaticSize.X, AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0, 0, 1, 0) })
-		hlist(wrap, 7).VerticalAlignment = Enum.VerticalAlignment.Center
-		tabIcon = makeIcon(wrap, cfg.Icon, 15, 1)
-		lbl = new("TextLabel", { Parent = wrap, LayoutOrder = 2, BackgroundTransparency = 1,
-			AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
-			Text = string.upper(cfg.Title or "TAB"), TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.ExtraBold),
-			TextSize = 12 })
-	else
-		lbl = new("TextLabel", { Parent = btn, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
-			Text = string.upper(cfg.Title or "TAB"), TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.ExtraBold),
-			TextSize = 12 })
-	end
+	local pagePad = pad(page, 12, 0, 12, 0)
+	local pageList = vlist(page, 10)
+	local btn = new("TextButton", { Parent = win._tabBar, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 2,
+		Text = "", Size = UDim2.new(0, 0, 1, 0), AutoButtonColor = false, ClipsDescendants = true })
+	local fill = new("Frame", { Parent = btn, BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1) })
+	local wrap = new("Frame", { Parent = btn, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0), Size = UDim2.new(0, 0, 1, 0), ZIndex = 2 })
+	hlist(wrap, 7)
+	local tabIcon = iconProps(cfg.Icon) and makeIcon(wrap, cfg.Icon, 16, 1) or nil
+	local lbl = label(wrap, caps(tr(cfg.Title or "TAB")), 12, Enum.FontWeight.ExtraBold, INK)
+	lbl.LayoutOrder = 2
+	tooltip(win, btn, function() return win._tabFold and not lbl.Visible and caps(tr(cfg.Title or "TAB")) or nil end)
 
 	local tab = setmetatable({ _win = win, _page = page, _btn = btn, _lbl = lbl, _title = cfg.Title or "TAB",
-		_header = cfg.Header == true }, Tab)
+		_header = cfg.Header == true, _icon = tabIcon, _pad = pagePad, _list = pageList }, Tab)
 	-- Single source of truth for the tab colour so hover + select never fight each other.
 	-- Cancel the in-flight tween first, else a hover tween can override the select colour.
 	local function refresh()
-		local active = win._activeTab == tab
-		local target = active and INK or (tab._hover and ACCENT:Lerp(INK, 0.16) or ACCENT)
-		if tab._ctween then tab._ctween:Cancel() end
-		tab._ctween = TweenService:Create(btn, TWEEN, { BackgroundColor3 = target })
-		tab._ctween:Play()
-		lbl.TextColor3 = active and ACCENT or INK
-		if tabIcon and isLucide(cfg.Icon) then tabIcon.ImageColor3 = active and ACCENT or INK end -- follow the label (game art keeps its colours)
+		local active = win._activeTab == tab and not RESP.searching
+		tween(fill, { BackgroundTransparency = (tab._hover and not active) and 0.9 or 1 })
+		tween(lbl, { TextColor3 = active and ACCENT or INK })
+		if tabIcon and isLucide(cfg.Icon) then tween(tabIcon, { ImageColor3 = active and ACCENT or INK }) end -- follow the label (game art keeps its colours)
 	end
 	tab._refresh = refresh
-	btn.MouseButton1Click:Connect(function() win:_selectTab(tab) end)
-	btn.MouseEnter:Connect(function() tab._hover = true; refresh() end)
-	btn.MouseLeave:Connect(function() tab._hover = false; refresh() end)
+	listen(btn.MouseButton1Click, function() win:_selectTab(tab) end)
+	listen(btn.MouseEnter, function() tab._hover = true; refresh() end)
+	listen(btn.MouseLeave, function() tab._hover = false; refresh() end)
 	table.insert(win._tabs, tab)
-	-- Equal-width tabs via scale. (UIFlexItem Fill collapses to 0 when EVERY sibling is Fill,
-	-- so we size explicitly and re-split on each new tab.)
-	local n = #win._tabs
-	for _, tb in ipairs(win._tabs) do tb._btn.Size = UDim2.new(1 / n, 0, 1, 0) end
 	if #win._tabs == 1 then win:_selectTab(tab) end
+	win:_respChrome()
 	return tab
 end
 NEON.Tab = NEON.CreateTab
@@ -903,17 +1612,19 @@ local function toggleControl(win, ctrl, cfg)
 	local on = cfg.Default and true or false
 	win._toggleStates[id] = on
 	local track = new("TextButton", { Parent = ctrl, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-		Size = UDim2.fromOffset(58, 28), BackgroundColor3 = INK, BackgroundTransparency = on and 0 or 1 })
-	stroke(track, 1.5, INK); corner(track, 999)
+		Size = UDim2.fromOffset(46, 26), BackgroundColor3 = INK, BackgroundTransparency = on and 0 or 0.7 })
+	corner(track, 999)
 	local knob = new("Frame", { Parent = track, BorderSizePixel = 0, Size = UDim2.fromOffset(20, 20),
-		Position = UDim2.fromOffset(on and 33 or 3, 3), BackgroundColor3 = on and ACCENT or INK })
+		Position = UDim2.fromOffset(on and 23 or 3, 3), BackgroundColor3 = ACCENT })
 	corner(knob, 999)
 	local function render()
-		track.BackgroundTransparency = on and 0 or 1
-		tween(knob, { Position = UDim2.fromOffset(on and 33 or 3, 3), BackgroundColor3 = on and ACCENT or INK })
+		tween(track, { BackgroundTransparency = on and 0 or 0.7 })
+		tween(knob, { Position = UDim2.fromOffset(on and 23 or 3, 3) })
 		win._toggleStates[id] = on; win:_refreshCount()
 	end
-	track.MouseButton1Click:Connect(function()
+	local hit = new("TextButton", { Parent = track, Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 12, 1, 18) })
+	listen(hit.MouseButton1Click, function()
 		on = not on; render()
 		if cfg.Callback then task.spawn(cfg.Callback, on) end
 	end)
@@ -986,8 +1697,10 @@ local function attachPanel(self, win, cfg, ctrl)
 	-- The height is read at CLICK time, not at build time: on the first frame the layout has not run yet
 	-- and panel.AbsoluteSize.Y is still 0.
 	local open = false
-	exp.MouseButton1Click:Connect(function()
-		open = not open
+	local row = card and card.Parent
+	local refs = row and RESP.rows[row]
+	local function setOpen(v)
+		open = v
 		if ic then tween(ic, { Rotation = open and 180 or 0 }) end
 		if cardPad then tween(cardPad, { PaddingBottom = UDim.new(0, open and 10 or 0) }) end
 		if open then
@@ -997,9 +1710,13 @@ local function attachPanel(self, win, cfg, ctrl)
 			-- dropdown closing, a re-layout -- left the wrap tall and a dead strip under the last row.
 			-- AutomaticSize cannot go stale, and a listener patching the size after the fact cannot beat it.
 			wrap.AutomaticSize = Enum.AutomaticSize.None
-			local t = tween(wrap, { Size = UDim2.new(1, -20, 0, panel.AbsoluteSize.Y) })
-			t.Completed:Connect(function()
-				if open then wrap.AutomaticSize = Enum.AutomaticSize.Y end
+			local t = tween(wrap, { Size = UDim2.new(1, -20, 0, panel.AbsoluteSize.Y / math.max(win._scale.Scale, 0.01)) })
+			listen(t.Completed, function()
+				if not open then return end
+				-- the offset must go back to 0: AutomaticSize treats it as a MINIMUM, so the height animated to would stay as
+				-- empty space when rows leave the panel (a search, or a row that depends on another)
+				wrap.AutomaticSize = Enum.AutomaticSize.Y
+				wrap.Size = UDim2.new(1, -20, 0, 0)
 			end)
 		else
 			-- ⭐ CLOSE A DROPDOWN THAT BELONGS TO THIS PANEL (user "kalau framenya ditutup dropdownnya otomatis
@@ -1013,10 +1730,22 @@ local function attachPanel(self, win, cfg, ctrl)
 			end
 			-- pin the height AutomaticSize was holding before animating it away, or the tween starts from 0
 			wrap.AutomaticSize = Enum.AutomaticSize.None
-			wrap.Size = UDim2.new(1, -20, 0, wrap.AbsoluteSize.Y)
+			wrap.Size = UDim2.new(1, -20, 0, wrap.AbsoluteSize.Y / math.max(win._scale.Scale, 0.01))
 			tween(wrap, { Size = UDim2.new(1, -20, 0, 0) })
 		end
-	end)
+	end
+	RESP.panels[panel] = { row = row, set = setOpen, isOpen = function() return open end }
+	if cfg.Open then -- before the first layout there is no height to animate to: just be open
+		open = true
+		wrap.AutomaticSize = Enum.AutomaticSize.Y
+		if ic then ic.Rotation = 180 end
+		if cardPad then cardPad.PaddingBottom = UDim.new(0, 10) end
+	end
+	listen(exp.MouseButton1Click, function() setOpen(not open) end)
+	if refs then
+		refs.toggle = function() setOpen(not open) end
+	end
+	return function(v) if v ~= open then setOpen(v) end end
 end
 
 -- ⭐ TOGGLE GROUP: a toggle that OWNS a panel of sub-settings (2026-09-23, user "kenapa ga di buat
@@ -1046,8 +1775,8 @@ function Tab:Group(cfg)
 	local win = self._win
 	local _, left, top, ctrl = makeRow(self._page, cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
-	attachPanel(self, win, cfg, ctrl)
-	return {}
+	local set = attachPanel(self, win, cfg, ctrl)
+	return { SetOpen = function(_, v) set(v and true or false) end }
 end
 
 function Tab:Checkbox(cfg)
@@ -1057,17 +1786,17 @@ function Tab:Checkbox(cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
 	local on = cfg.Default and true or false
 	local box = new("TextButton", { Parent = ctrl, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-		BackgroundTransparency = 1, Size = UDim2.fromOffset(26, 26) })
-	stroke(box, 1.5, INK); corner(box, 4)
-	local fill = new("Frame", { Parent = box, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(14, 14), BackgroundColor3 = INK, BackgroundTransparency = on and 0 or 1, BorderSizePixel = 0 })
-	corner(fill, 3)
-	box.MouseButton1Click:Connect(function()
-		on = not on; fill.BackgroundTransparency = on and 0 or 1
+		BackgroundColor3 = INK, Size = UDim2.fromOffset(26, 26) })
+	corner(box, CTRL_R)
+	local tick = makeIcon(box, "check", 16)
+	tick.AnchorPoint, tick.Position, tick.ImageColor3 = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), ACCENT
+	local function render() box.BackgroundTransparency = on and 0 or 0.8; tick.Visible = on end
+	render()
+	listen(box.MouseButton1Click, function()
+		on = not on; render()
 		if cfg.Callback then task.spawn(cfg.Callback, on) end
 	end)
-	local api = { Set = function(_, v) on = v and true or false; fill.BackgroundTransparency = on and 0 or 1 end,
-		Get = function() return on end }
+	local api = { Set = function(_, v) on = v and true or false; render() end, Get = function() return on end }
 	bindFlag(win, cfg, function() return on end, function(v) api:Set(v) end)
 	return api
 end
@@ -1082,34 +1811,38 @@ function Tab:Slider(cfg)
 	local holder = new("Frame", { Parent = ctrl, BackgroundTransparency = 1, Size = UDim2.fromOffset(250, 24) })
 	hlist(holder, 14).VerticalAlignment = Enum.VerticalAlignment.Center
 	local track = new("TextButton", { Parent = holder, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-		BackgroundColor3 = INK, BackgroundTransparency = 0.72, Size = UDim2.new(1, -68, 0, 4) })
+		BackgroundColor3 = INK, BackgroundTransparency = 0.8, Size = UDim2.new(1, -68, 0, 6) })
 	new("UIFlexItem", { Parent = track, FlexMode = Enum.UIFlexMode.Fill }); corner(track, 999)
+	local hit = new("TextButton", { Parent = track, Text = "", AutoButtonColor = false, BackgroundTransparency = 1, ZIndex = 3,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 20, 0, 36) })
 	local fill = new("Frame", { Parent = track, BackgroundColor3 = INK, BorderSizePixel = 0,
 		Size = UDim2.new((value - min) / (max - min), 0, 1, 0) }); corner(fill, 999)
 	local knob = new("Frame", { Parent = track, AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0,
-		Position = UDim2.new((value - min) / (max - min), 0, 0.5, 0), Size = UDim2.fromOffset(12, 12),
-		BackgroundColor3 = INK }); corner(knob, 999)
+		Position = UDim2.new((value - min) / (max - min), 0, 0.5, 0), Size = UDim2.fromOffset(18, 18),
+		BackgroundColor3 = INK }); corner(knob, 999); stroke(knob, 3, ACCENT)
 	local valLbl = new("TextLabel", { Parent = holder, BackgroundTransparency = 1, Size = UDim2.fromOffset(54, 20),
 		Text = value .. (cfg.Unit or ""), TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 13,
 		TextXAlignment = Enum.TextXAlignment.Right })
+	local dec = #(tostring(step):match("%.(%d+)$") or "") -- 0.1 steps read 0.3, not 0.30000000000000004
 	local function apply(v)
-		value = math.clamp(math.floor((v - min) / step + 0.5) * step + min, min, max)
+		v = math.clamp(math.floor((v - min) / step + 0.5) * step + min, min, max)
+		v = tonumber(string.format("%." .. dec .. "f", v))
+		local same = v == value
+		value = v
 		local f = (value - min) / (max - min)
 		fill.Size = UDim2.new(f, 0, 1, 0); knob.Position = UDim2.new(f, 0, 0.5, 0)
 		valLbl.Text = value .. (cfg.Unit or "")
-		if cfg.Callback then task.spawn(cfg.Callback, value) end
+		if cfg.Callback and not same then task.spawn(cfg.Callback, value) end -- a drag inside one step is not a change
 	end
 	local function fromX(x) apply(min + (max - min) * math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)) end
 	-- ⭐ this element is why the count scaled: it held a permanent InputChanged AND a permanent
 	-- InputEnded, so every slider on the panel cost two global listeners that ran on every mouse move.
 	local function move(i) fromX(i.Position.X) end
-	track.InputBegan:Connect(function(i)
+	listen(hit.InputBegan, function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 			fromX(i.Position.X)
 			dragTrack(track, move)
-			i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End then dragTrack(track, nil) end
-			end)
+			onRelease(i, function() dragTrack(track, nil) end)
 		end
 	end)
 	local api = { Set = function(_, v) apply(v) end, Get = function() return value end }
@@ -1139,27 +1872,32 @@ function Tab:Number(cfg)
 	local function places(v) return tonumber(string.format("%." .. dec .. "f", v)) end
 	local val = math.clamp(places(tonumber(cfg.Default) or minV), minV, maxV)
 
-	local box = new("Frame", { Parent = ctrl, BackgroundColor3 = INK, BackgroundTransparency = 0.9,
-		BorderSizePixel = 0, Size = UDim2.fromOffset(0, 38), AutomaticSize = Enum.AutomaticSize.X })
-	corner(box, 8); hlist(box, 0)
-	local function stepBtn(txt, order)
-		return new("TextButton", { Parent = box, LayoutOrder = order, Text = txt, AutoButtonColor = false,
-			BackgroundTransparency = 1, Size = UDim2.fromOffset(38, 38), TextColor3 = INK,
-			FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 20 })
+	local box = new("Frame", { Parent = ctrl, BackgroundColor3 = INK, BackgroundTransparency = CTRL_REST,
+		BorderSizePixel = 0, Size = UDim2.fromOffset(0, CTRL_H), AutomaticSize = Enum.AutomaticSize.X })
+	corner(box, CTRL_R); hlist(box, 0)
+	local function stepBtn(icon, order)
+		local sb = new("TextButton", { Parent = box, LayoutOrder = order, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+			BackgroundColor3 = INK, BackgroundTransparency = 1, Size = UDim2.fromOffset(CTRL_H, CTRL_H) })
+		corner(sb, CTRL_R)
+		local ic = makeIcon(sb, icon, 14)
+		ic.AnchorPoint, ic.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+		listen(sb.MouseEnter, function() tween(sb, { BackgroundTransparency = CTRL_REST }) end)
+		listen(sb.MouseLeave, function() tween(sb, { BackgroundTransparency = 1 }) end)
+		return sb, ic
 	end
-	local minus = stepBtn("\u{2212}", 1) -- a real minus sign: a hyphen sits too high against the plus
+	local minus, minusIc = stepBtn("minus", 1)
 	-- ⭐ THE NUMBER IS TYPEABLE, THE UNIT STAYS (2026-10-07, user "angkanya bisa kita edit, min di belakangnya bisa
 	-- kita set"). The value is a TextBox and cfg.Suffix its own label beside it, so typing never has to step around
 	-- " min" and the unit cannot be typed away. Both size to their text: a 10-digit value fits without a fixed width.
 	local mid = new("Frame", { Parent = box, LayoutOrder = 2, BackgroundTransparency = 1,
-		Size = UDim2.fromOffset(0, 38), AutomaticSize = Enum.AutomaticSize.X })
+		Size = UDim2.fromOffset(0, CTRL_H), AutomaticSize = Enum.AutomaticSize.X })
 	pad(mid, 0, 4, 0, 4)
-	local ml = hlist(mid, 4); ml.VerticalAlignment = Enum.VerticalAlignment.Center
-	new("UISizeConstraint", { Parent = mid, MinSize = Vector2.new(62, 38) })
+	local ml = hlist(mid, cfg.Suffix == "%" and 1 or 4); ml.VerticalAlignment = Enum.VerticalAlignment.Center
+	new("UISizeConstraint", { Parent = mid, MinSize = Vector2.new(58, CTRL_H) })
 	ml.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	-- cfg.Prefix: a fixed label BEFORE the value ("$" for money), the mirror of Suffix
 	local pre = cfg.Prefix and new("TextLabel", { Parent = mid, LayoutOrder = 0, BackgroundTransparency = 1,
-		Size = UDim2.fromOffset(0, 38), AutomaticSize = Enum.AutomaticSize.X, Text = tostring(cfg.Prefix),
+		Size = UDim2.fromOffset(0, CTRL_H), AutomaticSize = Enum.AutomaticSize.X, Text = tostring(cfg.Prefix),
 		TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 14 }) or nil
 	-- MIN WIDTH 24 (2026-10-08, user "number input menit ga bisa di custom"): with a 0 base width the box was exactly as
 	-- wide as its text -- 4.8px for "5", 0px once cleared -- so there was nothing to click to type into. The offset is
@@ -1167,18 +1905,18 @@ function Tab:Number(cfg)
 	-- The digits hug their label (right-aligned against a Suffix, left against a Prefix) so the floor does not open a
 	-- gap between "5" and "min".
 	local entry = new("TextBox", { Parent = mid, LayoutOrder = 1, BackgroundTransparency = 1, ClearTextOnFocus = false,
-		Size = UDim2.fromOffset(24, 38), AutomaticSize = Enum.AutomaticSize.X, Text = "", TextColor3 = INK,
+		Size = UDim2.fromOffset(24, CTRL_H), AutomaticSize = Enum.AutomaticSize.X, Text = "", TextColor3 = INK,
 		TextXAlignment = (cfg.Suffix and Enum.TextXAlignment.Right) or (cfg.Prefix and Enum.TextXAlignment.Left)
 			or Enum.TextXAlignment.Center,
 		FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 14 })
 	local unit = cfg.Suffix and new("TextLabel", { Parent = mid, LayoutOrder = 2, BackgroundTransparency = 1,
-		Size = UDim2.fromOffset(0, 38), AutomaticSize = Enum.AutomaticSize.X, Text = tostring(cfg.Suffix),
+		Size = UDim2.fromOffset(0, CTRL_H), AutomaticSize = Enum.AutomaticSize.X, Text = tostring(cfg.Suffix),
 		TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 14 }) or nil
-	local plus = stepBtn("+", 3)
+	local plus, plusIc = stepBtn("plus", 3)
 
 	local function render()
 		if val == 0 and cfg.ZeroLabel then
-			entry.Text = tostring(cfg.ZeroLabel)
+			entry.Text = tr(tostring(cfg.ZeroLabel))
 			if unit then unit.Visible = false end
 			if pre then pre.Visible = false end
 		else
@@ -1187,8 +1925,8 @@ function Tab:Number(cfg)
 			if pre then pre.Visible = true end
 		end
 		-- a step that cannot move is DIMMED, not removed, so the control never changes width mid-use
-		minus.TextTransparency = (val <= minV) and 0.6 or 0
-		plus.TextTransparency = (val >= maxV) and 0.6 or 0
+		minusIc.ImageTransparency = (val <= minV) and 0.65 or 0
+		plusIc.ImageTransparency = (val >= maxV) and 0.65 or 0
 	end
 	local function set(v, fire)
 		v = math.clamp(places(v), minV, maxV) -- the step's decimals, not whole numbers (see dec above)
@@ -1196,15 +1934,17 @@ function Tab:Number(cfg)
 		val = v; render()
 		if fire and cfg.Callback then task.spawn(cfg.Callback, val) end
 	end
-	minus.MouseButton1Click:Connect(function() set(val - step, true) end)
-	plus.MouseButton1Click:Connect(function() set(val + step, true) end)
+	listen(minus.MouseButton1Click, function() set(val - step, true) end)
+	listen(plus.MouseButton1Click, function() set(val + step, true) end)
 	-- typed value: digits only (commas, spaces, "$" and the like are dropped), clamped like a step; junk restores
-	entry.FocusLost:Connect(function()
+	listen(entry.FocusLost, function()
 		local n = tonumber((entry.Text:gsub("[^%d%.%-]", "")))
 		if n then set(n, true) end
 		render() -- always: shows the clamped value, or puts the old one back
 	end)
 	render()
+	RELANG[#RELANG + 1] = render
+	if unit then say(unit, cfg.Suffix) end
 
 	local api = { Set = function(_, v) set(v, false) end, Get = function() return val end }
 	bindFlag(win, cfg, function() return val end, function(v) api:Set(v) end)
@@ -1216,12 +1956,13 @@ function Tab:Input(cfg)
 	autosaveCb(win, cfg)
 	local _, left, top, ctrl = makeRow(self._page, cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
-	local box = new("TextBox", { Parent = ctrl, Size = UDim2.fromOffset(210, 36), BackgroundTransparency = 1,
-		Text = string.upper(tostring(cfg.Default or "")), PlaceholderText = string.upper(cfg.Placeholder or ""),
+	local box = new("TextBox", { Parent = ctrl, Size = UDim2.fromOffset(210, CTRL_H), BackgroundColor3 = INK, BackgroundTransparency = CTRL_REST,
+		BorderSizePixel = 0, ClipsDescendants = true,
+		Text = string.upper(tostring(cfg.Default or "")), 
 		TextColor3 = INK, PlaceholderColor3 = INK, ClearTextOnFocus = false, FontFace = bodyFont(),
 		TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left })
-	stroke(box, 1.5, INK); corner(box, 4); pad(box, 9, 11, 9, 11)
-	box.FocusLost:Connect(function()
+	corner(box, CTRL_R); pad(box, 0, 12, 0, 12); say(box, cfg.Placeholder, true, "PlaceholderText")
+	listen(box.FocusLost, function()
 		box.Text = string.upper(box.Text)
 		if cfg.Callback then task.spawn(cfg.Callback, box.Text) end
 	end)
@@ -1236,24 +1977,32 @@ function Tab:Keybind(cfg)
 	local _, left, top, ctrl = makeRow(self._page, cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
 	local key = tostring(cfg.Default or "NONE")
-	local btn = new("TextButton", { Parent = ctrl, AutoButtonColor = false, BackgroundTransparency = 1,
-		Size = UDim2.fromOffset(0, 38), AutomaticSize = Enum.AutomaticSize.X, Text = "[ " .. key .. " ]",
-		TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 12 })
-	stroke(btn, 1.5, INK); corner(btn, 4); pad(btn, 10, 14, 10, 14)
+	local btn = new("TextButton", { Parent = ctrl, AutoButtonColor = false, BackgroundColor3 = INK, BorderSizePixel = 0,
+		Size = UDim2.fromOffset(0, CTRL_H), AutomaticSize = Enum.AutomaticSize.X, Text = "",
+		TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 13 })
+	corner(btn, CTRL_R); pad(btn, 0, 16, 0, 16)
 	local capturing
-	btn.MouseButton1Click:Connect(function()
-		capturing = true; btn.Text = "PRESS ANY KEY…"; btn.BackgroundTransparency = 0
-		btn.BackgroundColor3 = INK; btn.TextColor3 = ACCENT
+	local function render()
+		-- "RightShift" -> "Right Shift"; while listening the key is solid ink, like everything that is "on"
+		btn.Text = capturing and tr("Press a key") or (string.gsub(key, "(%l)(%u)", "%1 %2"))
+		btn.BackgroundTransparency = capturing and 0 or CTRL_REST
+		btn.TextColor3 = capturing and ACCENT or INK
+	end
+	render()
+	listen(btn.MouseEnter, function() if not capturing then tween(btn, { BackgroundTransparency = CTRL_HOVER }) end end)
+	listen(btn.MouseLeave, function() if not capturing then tween(btn, { BackgroundTransparency = CTRL_REST }) end end)
+	listen(btn.MouseButton1Click, function() capturing = true; win._capturing = true; render() end)
+	listen(UserInputService.InputBegan, function(i, gpe)
+		if not capturing or gpe or i.KeyCode == Enum.KeyCode.Unknown then return end
+		task.defer(function() win._capturing = false end)
+		capturing = false
+		local picked = i.KeyCode ~= Enum.KeyCode.Escape -- Escape cancels and keeps the old key
+		if picked then key = i.KeyCode.Name end
+		render()
+		if picked and cfg.Callback then task.spawn(cfg.Callback, i.KeyCode) end
 	end)
-	UserInputService.InputBegan:Connect(function(i, gpe)
-		if not capturing or gpe then return end
-		if i.KeyCode ~= Enum.KeyCode.Unknown then
-			capturing = false; key = i.KeyCode.Name
-			btn.Text = "[ " .. string.upper(key) .. " ]"; btn.BackgroundTransparency = 1; btn.TextColor3 = INK
-			if cfg.Callback then task.spawn(cfg.Callback, i.KeyCode) end
-		end
-	end)
-	local function setKey(v) key = tostring(v); btn.Text = "[ " .. string.upper(key) .. " ]" end
+	local function setKey(v) key = tostring(v); render() end
+	RELANG[#RELANG + 1] = render
 	local api = { Set = function(_, v) setKey(v) end, Get = function() return key end }
 	bindFlag(win, cfg, function() return key end, function(v) setKey(v) end)
 	return api
@@ -1266,8 +2015,8 @@ function Tab:Segmented(cfg)
 	addLabelAndBadge(top, cfg); addDesc(left, cfg)
 	local value = cfg.Default or (cfg.Options and cfg.Options[1])
 	local group = new("Frame", { Parent = ctrl, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 36), ClipsDescendants = true })
-	stroke(group, 1.5, INK); corner(group, 4); hlist(group, 0)
+		Size = UDim2.fromOffset(0, CTRL_H), BackgroundColor3 = INK, BorderSizePixel = 0 })
+	group.BackgroundTransparency = CTRL_REST; corner(group, CTRL_R); hlist(group, 0)
 	local buttons = {}
 	local function render()
 		for opt, b in pairs(buttons) do
@@ -1280,19 +2029,19 @@ function Tab:Segmented(cfg)
 		local b = new("TextButton", { Parent = group, LayoutOrder = i, AutoButtonColor = false, BorderSizePixel = 0,
 			BackgroundColor3 = INK, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
 			Size = UDim2.new(0, 0, 1, 0), Text = "" })
-		if i > 1 then new("Frame", { Parent = b, BackgroundColor3 = INK, BackgroundTransparency = 0.73,
-			BorderSizePixel = 0, Size = UDim2.new(0, 1, 1, 0) }) end
+		corner(b, CTRL_R)
 		local l = new("TextLabel", { Parent = b, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
-			Size = UDim2.new(0, 0, 1, 0), Text = string.upper(opt), TextColor3 = INK,
-			FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 11 })
-		pad(l, 9, 11, 9, 11)
+			Size = UDim2.new(0, 0, 1, 0), TextColor3 = INK,
+			FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 12 })
+		say(l, opt, true); pad(l, 0, 14, 0, 14)
 		buttons[opt] = { bg = b, lbl = l }
-		b.MouseButton1Click:Connect(function()
+		listen(b.MouseButton1Click, function()
 			value = opt; render()
 			if cfg.Callback then task.spawn(cfg.Callback, opt) end
 		end)
 	end
 	render()
+	if type(cfg.Settings) == "function" then attachPanel(self, win, cfg, ctrl) end
 	local api = { Set = function(_, v) value = v; render() end, Get = function() return value end }
 	bindFlag(win, cfg, function() return value end, function(v) api:Set(v) end)
 	return api
@@ -1300,7 +2049,7 @@ end
 
 -- floating tooltip shown while hovering `target`; getText() returns the text (nil/"" = no tip).
 -- Parented to the ScreenGui (not clipped), positioned just above the target, follows the panel.
-local function tooltip(win, target, getText)
+function tooltip(win, target, getText)
 	local tip = new("Frame", { Parent = win._gui, Visible = false, ZIndex = 300, BackgroundColor3 = INK,
 		BorderSizePixel = 0, AutomaticSize = Enum.AutomaticSize.XY, AnchorPoint = Vector2.new(0.5, 1) })
 	corner(tip, 4); pad(tip, 6, 9, 6, 9)
@@ -1314,15 +2063,15 @@ local function tooltip(win, target, getText)
 			p.Position.X.Offset + (target.AbsolutePosition.X - p.AbsolutePosition.X) + target.AbsoluteSize.X / 2,
 			p.Position.Y.Offset + (target.AbsolutePosition.Y - p.AbsolutePosition.Y) - 6)
 	end
-	target.MouseEnter:Connect(function()
+	listen(target.MouseEnter, function()
 		local t = getText and getText()
 		if not t or t == "" then return end
 		tip.T.Text = t; tip.Visible = true; place(); task.defer(place)
 		if conn then conn:Disconnect() end
-		conn = RunService.RenderStepped:Connect(place)
+		conn = listen(RunService.RenderStepped, place)
 	end)
-	target.MouseLeave:Connect(function() tip.Visible = false; if conn then conn:Disconnect(); conn = nil end end)
-	win._gui.Destroying:Connect(function() if conn then conn:Disconnect() end end)
+	listen(target.MouseLeave, function() tip.Visible = false; if conn then conn:Disconnect(); conn = nil end end)
+	listen(win._gui.Destroying, function() if conn then conn:Disconnect() end end)
 end
 
 -- Dropdown: single-select, or Multi = true for checkbox multi-select.
@@ -1346,14 +2095,13 @@ local function dropdownControl(win, ctrl, cfg)
 
 	-- button: no outline, subtle fill + hover tint
 	local btn = new("TextButton", { Parent = ctrl, AutoButtonColor = false, BorderSizePixel = 0,
-		Size = UDim2.fromOffset(190, 38), Text = "", BackgroundColor3 = INK, BackgroundTransparency = 0.9 })
-	corner(btn, 6)
+		Size = UDim2.fromOffset(190, CTRL_H), Text = "", BackgroundColor3 = INK, BackgroundTransparency = CTRL_REST })
+	corner(btn, CTRL_R)
 	local vlbl = new("TextLabel", { Parent = btn, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 12, 0.5, 0), Size = UDim2.new(1, -34, 1, 0), Text = string.upper(value or ""),
+		Position = UDim2.new(0, 12, 0.5, 0), Size = UDim2.new(1, -34, 1, 0), Text = caps(tr(value or "")), TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = INK, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
-	local arrow = new("TextLabel", { Parent = btn, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.new(1, -13, 0.5, 0), Size = UDim2.fromOffset(12, 12), Text = "▼", TextColor3 = INK,
-		FontFace = bodyFont(), TextSize = 10 })
+	local arrow = makeIcon(btn, "chevron-down", 14)
+	arrow.AnchorPoint, arrow.Position = Vector2.new(0.5, 0.5), UDim2.new(1, -16, 0.5, 0)
 
 	-- ⭐ OPTION ICONS (2026-10-24): cfg.Icons = { [option] = icon } (Lucide name, "rbxassetid://..." or a number).
 	-- Rows get the icon left of a left-aligned label; a single-select button shows the picked option's icon.
@@ -1362,7 +2110,7 @@ local function dropdownControl(win, ctrl, cfg)
 	-- ⭐ OPTION COLOURS (2026-11-07): cfg.Colors = { [option] = Color3 } tints that option's label in the list and, on a
 	-- single-select, the button text while it is the pick. Options with no entry keep INK.
 	local colors = type(cfg.Colors) == "table" and cfg.Colors or nil
-	local function inkOf(o) return (colors and o ~= nil and colors[o]) or INK end
+	local function inkOf(o) return (colors and o ~= nil and colors[o] and readable(colors[o])) or INK end
 	if not multi then vlbl.TextColor3 = inkOf(value) end
 	local hIcon
 	if icons and not multi then
@@ -1380,19 +2128,23 @@ local function dropdownControl(win, ctrl, cfg)
 		hIcon.Image = p.Image
 		hIcon.ImageRectSize = p.ImageRectSize or Vector2.zero
 		hIcon.ImageRectOffset = p.ImageRectOffset or Vector2.zero
-		hIcon.ImageColor3 = isLucide(icons[v]) and INK or Color3.new(1, 1, 1)
+		hIcon.ImageColor3 = (cfg.IconMask or isLucide(icons[v])) and INK or Color3.new(1, 1, 1)
 	end
 	setHeaderIcon(value)
 
 	-- preview text: single = the value; multi = joined selection, or "N SELECTED", or "NONE"
 	local function previewText()
-		if not multi then return string.upper(value or "") end
+		if not multi then return caps(tr(value or "")) end
 		local list = selectedList()
-		if #list == 0 then return string.upper(cfg.Placeholder or "NONE") end
-		if #list <= 2 then return string.upper(table.concat(list, ", ")) end
-		return #list .. " SELECTED"
+		if #list == 0 then return caps(tr(cfg.Placeholder or "None")) end
+		if #list <= 2 then
+			for i, o in ipairs(list) do list[i] = tr(o) end
+			return caps(table.concat(list, ", "))
+		end
+		return #list .. " " .. caps(tr("selected"))
 	end
 	local function refreshPreview() vlbl.Text = previewText() end
+	RELANG[#RELANG + 1] = refreshPreview
 	local function refreshChecks() for o, f in pairs(cbFills) do f.Visible = selSet[o] == true end end
 	refreshPreview()
 
@@ -1400,7 +2152,7 @@ local function dropdownControl(win, ctrl, cfg)
 	local disabled = cfg.Disabled or false
 	local function applyDisabled()
 		vlbl.TextTransparency = disabled and 0.55 or 0
-		arrow.TextTransparency = disabled and 0.6 or 0
+		arrow.ImageTransparency = disabled and 0.6 or 0
 		btn.BackgroundTransparency = disabled and 0.94 or 0.9
 	end
 	tooltip(win, btn, function() return cfg.Tooltip end)
@@ -1483,6 +2235,12 @@ local function dropdownControl(win, ctrl, cfg)
 	local EDGE = 6
 	local function positionAt()
 		if not btn.Parent then return end
+		local sf = win._scroll
+		if isOpen and (btn.AbsolutePosition.Y + btn.AbsoluteSize.Y < sf.AbsolutePosition.Y
+			or btn.AbsolutePosition.Y > sf.AbsolutePosition.Y + sf.AbsoluteSize.Y) then -- its row was scrolled away
+			if win._closePopup then win:_closeAnyPopup() end
+			return
+		end
 		local p = win._panel
 		local sc = math.max(win._scale.Scale, 0.01)
 		local bx = p.Position.X.Offset + (btn.AbsolutePosition.X - p.AbsolutePosition.X)
@@ -1506,6 +2264,7 @@ local function dropdownControl(win, ctrl, cfg)
 	local function close()
 		if not isOpen then return end
 		isOpen = false
+		if win._openDropdown == root then win._openDropdown, win._closePopup = nil, nil end
 		for _, c in ipairs(conns) do c:Disconnect() end
 		conns = {}
 		tween(root, { GroupTransparency = 1 }, T)
@@ -1516,15 +2275,16 @@ local function dropdownControl(win, ctrl, cfg)
 	end
 
 	-- locked = shown greyed out and unclickable (api:SetLocked); dims = the parts that grey out per option
-	local locked, dims = {}, {}
+	local locked, dims, ticks = {}, {}, {}
+	local function refreshTicks() for o, t in pairs(ticks) do t.Visible = o == value end end
 	-- rows are (re)built from allOpts; api:SetOptions swaps the list in place (e.g. a live player list)
 	local function buildRows()
 	for _, r in ipairs(rows) do r:Destroy() end
-	rows, dims, cbFills = {}, {}, {}
+	rows, dims, cbFills, ticks = {}, {}, {}, {}
 	for i, opt in ipairs(allOpts) do
 		local ob = new("TextButton", { Parent = menu, LayoutOrder = i, AutoButtonColor = false,
 			BackgroundColor3 = INK, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, OPT_H),
-			Text = multi and "" or string.upper(opt), TextColor3 = inkOf(opt), FontFace = bodyFont(), TextSize = 12 })
+			Text = "", TextColor3 = inkOf(opt), FontFace = bodyFont(), TextSize = 12 })
 		if multi then   -- checkbox on the left + left-aligned label
 			local cbx = new("Frame", { Parent = ob, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 11, 0.5, 0),
 				Size = UDim2.fromOffset(15, 15), BackgroundColor3 = INK, BackgroundTransparency = 1 })
@@ -1535,28 +2295,32 @@ local function dropdownControl(win, ctrl, cfg)
 			corner(fill, 2)
 			cbFills[opt] = fill
 			local ic = icons and makeIcon(ob, icons[opt], 16, 0) or nil
+			if ic and cfg.IconMask then ic.ImageColor3 = INK end
 			if ic then ic.AnchorPoint = Vector2.new(0, 0.5); ic.Position = UDim2.new(0, 33, 0.5, 0) end
 			local lx = icons and 55 or 34
 			local lbl = new("TextLabel", { Parent = ob, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, lx, 0.5, 0), Size = UDim2.new(1, -(lx + 6), 1, 0), Text = string.upper(opt), TextColor3 = inkOf(opt),
+				Position = UDim2.new(0, lx, 0.5, 0), Size = UDim2.new(1, -(lx + 6), 1, 0), TextColor3 = inkOf(opt),
 				FontFace = bodyFont(), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left })
+			say(lbl, opt, true)
 			dims[opt] = { lbl = lbl, st = st, ic = ic }
-		elseif icons then   -- icon on the left + left-aligned label
-			ob.Text = ""
-			local ic = makeIcon(ob, icons[opt], 16, 0)
+		else   -- optional icon, left-aligned label like the button above it, a tick on the pick
+			local ic = icons and makeIcon(ob, icons[opt], 16, 0) or nil
+			if ic and cfg.IconMask then ic.ImageColor3 = INK end
 			if ic then ic.AnchorPoint = Vector2.new(0, 0.5); ic.Position = UDim2.new(0, 12, 0.5, 0) end
 			local lbl = new("TextLabel", { Parent = ob, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, 36, 0.5, 0), Size = UDim2.new(1, -42, 1, 0), Text = string.upper(opt), TextColor3 = inkOf(opt),
+				Position = UDim2.new(0, icons and 36 or 12, 0.5, 0), Size = UDim2.new(1, icons and -64 or -40, 1, 0), TextColor3 = inkOf(opt),
 				FontFace = bodyFont(), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
 				TextTruncate = Enum.TextTruncate.AtEnd })
+			say(lbl, opt, true)
+			local tick = makeIcon(ob, "check", 14)
+			tick.AnchorPoint, tick.Position, tick.Visible = Vector2.new(0.5, 0.5), UDim2.new(1, -16, 0.5, 0), opt == value
+			ticks[opt] = tick
 			dims[opt] = { lbl = lbl, ic = ic }
-		else
-			dims[opt] = { btn = ob }
 		end
 		rows[#rows + 1] = ob
-		ob.MouseEnter:Connect(function() if isOpen and not locked[opt] then tween(ob, { BackgroundTransparency = 0.85 }) end end)
-		ob.MouseLeave:Connect(function() tween(ob, { BackgroundTransparency = 1 }) end)
-		ob.MouseButton1Click:Connect(function()
+		listen(ob.MouseEnter, function() if isOpen and not locked[opt] then tween(ob, { BackgroundTransparency = 0.85 }) end end)
+		listen(ob.MouseLeave, function() tween(ob, { BackgroundTransparency = 1 }) end)
+		listen(ob.MouseButton1Click, function()
 			if locked[opt] then return end
 			if multi then                      -- toggle, keep the menu open
 				selSet[opt] = (not selSet[opt]) or nil
@@ -1564,7 +2328,7 @@ local function dropdownControl(win, ctrl, cfg)
 				refreshPreview()
 				if cfg.Callback then task.spawn(cfg.Callback, selectedList()) end
 			else
-				value = opt; vlbl.Text = string.upper(opt); vlbl.TextColor3 = inkOf(opt); setHeaderIcon(opt); close()
+				value = opt; vlbl.Text = caps(tr(opt)); vlbl.TextColor3 = inkOf(opt); setHeaderIcon(opt); refreshTicks(); close()
 				if cfg.Callback then task.spawn(cfg.Callback, opt) end
 			end
 		end)
@@ -1579,14 +2343,14 @@ local function dropdownControl(win, ctrl, cfg)
 	-- hidden = options taken out by api:SetHidden (e.g. already picked in a sibling dropdown); search filters the rest
 	local hidden = {}
 	local function applyFilter()
-		local q = searchBox and string.lower(searchBox.Text) or ""
+		local q = searchBox and low(searchBox.Text) or ""
 		for k, r in ipairs(rows) do
-			r.Visible = not hidden[allOpts[k]] and ((q == "") or (string.find(string.lower(allOpts[k]), q, 1, true) ~= nil))
+			r.Visible = not hidden[allOpts[k]] and ((q == "") or (string.find(both(allOpts[k]), q, 1, true) ~= nil))
 		end
 		layout(); positionAt()
 	end
 	if searchBox then
-		searchBox:GetPropertyChangedSignal("Text"):Connect(applyFilter)
+		listen(searchBox:GetPropertyChangedSignal("Text"), applyFilter)
 	end
 
 	local function open()
@@ -1600,15 +2364,15 @@ local function dropdownControl(win, ctrl, cfg)
 		tween(scl, { Scale = vs }, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out))
 		tween(arrow, { Rotation = 180 }, T); tween(btn, { BackgroundTransparency = 0.82 }, T)
 		-- follow the button/panel through SIGNALS rather than a RenderStepped poll
-		conns[#conns + 1] = btn:GetPropertyChangedSignal("AbsolutePosition"):Connect(positionAt)
-		conns[#conns + 1] = win._panel:GetPropertyChangedSignal("AbsolutePosition"):Connect(positionAt)
-		conns[#conns + 1] = win._panel:GetPropertyChangedSignal("AbsoluteSize"):Connect(positionAt)
+		conns[#conns + 1] = listen(btn:GetPropertyChangedSignal("AbsolutePosition"), positionAt)
+		conns[#conns + 1] = listen(win._panel:GetPropertyChangedSignal("AbsolutePosition"), positionAt)
+		conns[#conns + 1] = listen(win._panel:GetPropertyChangedSignal("AbsoluteSize"), positionAt)
 		win._openDropdown = root; win._closePopup = close; win._openBtn = btn
 	end
 
-	btn.MouseEnter:Connect(function() if not isOpen and not disabled then tween(btn, { BackgroundTransparency = 0.82 }) end end)
-	btn.MouseLeave:Connect(function() if not isOpen and not disabled then tween(btn, { BackgroundTransparency = 0.9 }) end end)
-	btn.MouseButton1Click:Connect(function()
+	listen(btn.MouseEnter, function() if not isOpen and not disabled then tween(btn, { BackgroundTransparency = 0.82 }) end end)
+	listen(btn.MouseLeave, function() if not isOpen and not disabled then tween(btn, { BackgroundTransparency = 0.9 }) end end)
+	listen(btn.MouseButton1Click, function()
 		if disabled then return end
 		if win._closePopup and win._openDropdown ~= root then win._closePopup(); win._openDropdown = nil; win._closePopup = nil end
 		if isOpen then close() else open() end
@@ -1620,12 +2384,12 @@ local function dropdownControl(win, ctrl, cfg)
 	-- per WINDOW, shared by every dropdown in it: both reference libraries connect one InputBegan per
 	-- DROPDOWN, which is the single place neither of them scales.
 	if not win._outsideConn then
-		win._outsideConn = UserInputService.InputBegan:Connect(function(i, gpe)
+		win._outsideConn = listen(UserInputService.InputBegan, function(i, gpe)
 			if gpe then return end
 			if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
 			local pop = win._openDropdown
 			if not (pop and pop.Visible and win._closePopup) then return end
-			local m = UserInputService:GetMouseLocation()
+			local m = i.Position -- same space as AbsolutePosition; GetMouseLocation adds the top-bar inset
 			local function inside(o)
 				local ap, as = o.AbsolutePosition, o.AbsoluteSize
 				return m.X >= ap.X and m.X <= ap.X + as.X and m.Y >= ap.Y and m.Y <= ap.Y + as.Y
@@ -1646,7 +2410,7 @@ local function dropdownControl(win, ctrl, cfg)
 				if type(v) == "table" then for _, o in ipairs(v) do selSet[o] = true end end
 				refreshChecks(); refreshPreview()
 			else
-				value = v; vlbl.Text = string.upper(v); vlbl.TextColor3 = inkOf(v); setHeaderIcon(v)
+				value = v; vlbl.Text = caps(tr(v)); vlbl.TextColor3 = inkOf(v); setHeaderIcon(v); refreshTicks()
 			end
 		end,
 		SetDisabled = function(_, v) disabled = v and true or false; if disabled and isOpen then close() end; applyDisabled() end,
@@ -1734,20 +2498,33 @@ function Tab:Colorpicker(cfg)
 	local value = cfg.Default or swatches[1]
 	local row = new("Frame", { Parent = ctrl, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
 		Size = UDim2.fromOffset(0, 30) })
-	hlist(row, 10).VerticalAlignment = Enum.VerticalAlignment.Center
+	hlist(row, 6).VerticalAlignment = Enum.VerticalAlignment.Center
 	local btns = {}
 	local function render()
 		for hex, b in pairs(btns) do
 			local a = hex == value
-			b.stroke.Transparency = a and 0 or 0.8; b.stroke.Thickness = a and 2.5 or 2
+			b.stroke.Transparency = a and 0 or 1
+			b.tick.Visible = a
+			tween(b.dot, { Size = UDim2.fromOffset(a and 22 or 24, a and 22 or 24) })
 		end
 	end
 	for i, hex in ipairs(swatches) do
-		local b = new("TextButton", { Parent = row, LayoutOrder = i, AutoButtonColor = false, Text = "",
-			BorderSizePixel = 0, Size = UDim2.fromOffset(30, 30), BackgroundColor3 = Color3.fromHex(hex) })
-		local st = stroke(b, 2, INK); corner(b, 4)
-		btns[hex] = { btn = b, stroke = st }
-		b.MouseButton1Click:Connect(function()
+		local c = Color3.fromHex(hex)
+		local b = new("TextButton", { Parent = row, LayoutOrder = i, AutoButtonColor = false, Text = "", BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(30, 30) })
+		corner(b, 999)
+		local st = stroke(b, 2, INK, 1)
+		local dot = new("Frame", { Parent = b, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(24, 24), BackgroundColor3 = c, BorderSizePixel = 0 })
+		corner(dot, 999); stroke(dot, 1, INK, 0.75)
+		local tick = makeIcon(dot, "check", 14)
+		tick.AnchorPoint, tick.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+		tick.ImageColor3 = contrast(c, INK_DARK) >= contrast(c, INK_LIGHT) and INK_DARK or INK_LIGHT
+		RAW[dot], RAW[tick] = true, true -- their colour is the choice, not the theme
+		btns[hex] = { btn = b, stroke = st, dot = dot, tick = tick }
+		listen(b.MouseEnter, function() if hex ~= value then tween(dot, { Size = UDim2.fromOffset(27, 27) }) end end)
+		listen(b.MouseLeave, function() if hex ~= value then tween(dot, { Size = UDim2.fromOffset(24, 24) }) end end)
+		listen(b.MouseButton1Click, function()
 			value = hex; render()
 			if cfg.Callback then task.spawn(cfg.Callback, Color3.fromHex(hex)) end
 		end)
@@ -1759,6 +2536,34 @@ function Tab:Colorpicker(cfg)
 	}
 	bindFlag(win, cfg, function() return value end, function(hex) value = tostring(hex); render() end)
 	return api
+end
+
+-- the language picker, for any page: every copy shows the same choice (the menu settings carry one already)
+function Tab:Language()
+	local win = self._win
+	if not win._languages then return end
+	local names, codes, nameOf = { "Auto" }, { Auto = "auto" }, { auto = "Auto" }
+	for _, l in ipairs(win._languages) do
+		names[#names + 1] = l[2]; codes[l[2]] = l[1]; nameOf[l[1]] = l[2]
+	end
+	local row = self:Dropdown{ Title = "Language", Desc = "Auto follows your region", Keywords = "bahasa idioma",
+		Options = names, Default = nameOf[win._lang] or "Auto", Callback = function(name) win:SetLanguage(codes[name] or "auto") end }
+	win._langRows[#win._langRows + 1] = function() row:Set(nameOf[win._lang] or "Auto") end
+	return row
+end
+
+-- the menu's own settings (behind the gear); saved by the window
+function Tab:_menuSettings()
+	local win = self._win
+	self:Section{ Title = "Menu Settings", Icon = "sliders-horizontal" }
+	self:Colorpicker{ Title = "Theme", Swatches = THEMES, Default = string.upper(ACCENT:ToHex()),
+		Callback = function(c) win:SetAccent(c) end }
+	self:Language()
+	win._sizeRow = self:Number{ Title = "Size", Min = 60, Max = 180, Step = 5, Suffix = "%",
+		Default = math.floor((win._zoom or 1) * 100 + 0.5), Callback = function(n) win:SetSize(n / 100) end }
+	self:Toggle{ Title = "Floating Button", Desc = "Close the menu into a small button", Default = win._useFab,
+		Callback = function(on) win:SetMenuButton(on) end }
+	self:Keybind{ Title = "Menu Key", Default = win._key.Name, Callback = function(k) win:SetToggleKey(k) end }
 end
 
 -- Button. Options beyond the usual Title/Desc/Icon:
@@ -1804,11 +2609,11 @@ function Tab:Button(cfg)
 			-- ⭐ (t, r, b, l). Written 16, 9, 16, 9 this was 16 of VERTICAL padding on a two-line cell and
 			-- only 9 at the sides -- the opposite of what a short, wide stat cell wants. Same slot mix-up
 			-- as the settings panel above; found by auditing every pad() call after that one.
-			pad(cell, 9, 16, 9, 16)
+			pad(cell, 6, 14, 6, 14)
 			vlist(cell, 2)
 			-- label() is already AutomaticSize.XY, so these size to their own text: no wrapping-to-zero
 			-- of the kind addDesc warns about, and the box grows to fit whatever the values become.
-			local cap = label(cell, string.upper(tostring(it.Title or "")), 10, Enum.FontWeight.Medium, INK)
+			local cap = say(label(cell, "", 10, Enum.FontWeight.Medium, INK), it.Title, true)
 			cap.LayoutOrder = 1; cap.TextTransparency = 0.45
 			local val = label(cell, tostring(it.Value or ""), 14, Enum.FontWeight.Bold, INK)
 			val.LayoutOrder = 2
@@ -1819,19 +2624,19 @@ function Tab:Button(cfg)
 	-- optional text box to the LEFT of the button (mockup: "Config name..." beside Save)
 	local box
 	if cfg.Placeholder then
-		box = new("TextBox", { Parent = ctrl, LayoutOrder = 1, BackgroundColor3 = INK, BackgroundTransparency = 0.92,
-			BorderSizePixel = 0, Size = UDim2.fromOffset(cfg.InputWidth or 190, 42), Text = "",
+		box = new("TextBox", { Parent = ctrl, LayoutOrder = 1, BackgroundColor3 = INK, BackgroundTransparency = CTRL_REST,
+			BorderSizePixel = 0, Size = UDim2.fromOffset(cfg.InputWidth or 190, CTRL_H), Text = "",
 			-- ⭐ upper-cased like every other caption in a row (titles and descs both are), so a lone
 			-- lower-case placeholder does not read as a different design. Only the PLACEHOLDER: what the
 			-- user types is untouched, which matters because Tab:Input uppercasing real text is what
 			-- destroyed webhook URLs and is why this box exists at all.
-			PlaceholderText = string.upper(tostring(cfg.Placeholder)), TextColor3 = INK, PlaceholderColor3 = INK,
+			TextColor3 = INK, PlaceholderColor3 = INK,
 			FontFace = bodyFont(), TextSize = 12, ClearTextOnFocus = false,
 			-- ⭐ clip and truncate: a long value (a webhook URL, a path) otherwise runs straight out of the
 			-- box, which is a bug the caller then has to patch from outside.
 			ClipsDescendants = true, TextTruncate = Enum.TextTruncate.AtEnd,
 			TextXAlignment = Enum.TextXAlignment.Left })
-		corner(box, 6); pad(box, 0, 12, 0, 12)
+		corner(box, CTRL_R); pad(box, 0, 12, 0, 12); say(box, cfg.Placeholder, true, "PlaceholderText")
 	end
 
 	-- ⭐ optional dropdown to the LEFT of the button, sharing the control row. It reuses the same
@@ -1851,7 +2656,7 @@ function Tab:Button(cfg)
 	local fg = danger and DANGER or ACCENT
 	local btn = new("TextButton", { Parent = ctrl, LayoutOrder = 2, AutoButtonColor = false,
 		BackgroundColor3 = danger and DANGER or INK, BackgroundTransparency = danger and 0.88 or 0,
-		BorderSizePixel = 0, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 42), Text = "" })
+		BorderSizePixel = 0, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, CTRL_H), Text = "" })
 	-- ⭐ CONTENT IN NORMAL FLOW, NOT A CENTRED OVERLAY (2026-09-22, user "button juga rusak").
 	-- The label used to sit in a wrapper anchored (0.5,0.5) at Position fromScale(0.5,0.5), and
 	-- AutomaticSize EXCLUDES scale-positioned children — the dependency is circular — so this button
@@ -1860,18 +2665,28 @@ function Tab:Button(cfg)
 	-- redesign; "EXECUTE" was simply always short enough to hide it.
 	-- (The TAB button's icon wrapper keeps that pattern on purpose: a tab is FIXED width, so centring
 	-- a scale-positioned child in it is correct — nothing there depends on AutomaticSize.)
-	-- Vertical padding is 0 on purpose: the height is fixed at 42 and VerticalAlignment centres the row.
-	corner(btn, 6); pad(btn, 0, 18, 0, 18)
+	-- Vertical padding is 0 on purpose: the height is fixed at CTRL_H and VerticalAlignment centres the row.
+	corner(btn, CTRL_R); pad(btn, 0, 15, 0, 15)
 	local bl = hlist(btn, 8)
 	bl.VerticalAlignment = Enum.VerticalAlignment.Center
 	bl.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	makeIcon(btn, cfg.ButtonIcon, 16, 1, fg)
-	local l = label(btn, cfg.Text or "Run", 13, Enum.FontWeight.ExtraBold, fg); l.LayoutOrder = 2
+	local l = say(label(btn, "", 13, Enum.FontWeight.ExtraBold, fg), cfg.Text or "Run"); l.LayoutOrder = 2
 
 	local restT = danger and 0.88 or 0
-	btn.MouseEnter:Connect(function() tween(btn, { BackgroundTransparency = danger and 0.8 or 0.12 }) end)
-	btn.MouseLeave:Connect(function() tween(btn, { BackgroundTransparency = restT }) end)
-	btn.MouseButton1Click:Connect(function()
+	listen(btn.MouseEnter, function() tween(btn, { BackgroundTransparency = danger and 0.8 or 0.12 }) end)
+	listen(btn.MouseLeave, function() tween(btn, { BackgroundTransparency = restT }) end)
+	local armed = 0
+	listen(btn.MouseButton1Click, function()
+		if danger and cfg.Confirm ~= false then -- destructive: the first press asks, a second within 3 s does it
+			if os.clock() > armed then
+				armed = os.clock() + 3
+				say(l, cfg.ConfirmText or "Press again")
+				task.delay(3, function() if os.clock() >= armed then say(l, cfg.Text or "Run") end end)
+				return
+			end
+			armed = 0; say(l, cfg.Text or "Run")
+		end
 		-- ⭐ NO AUTOMATIC TOAST (2026-09-22, user "jangan pakai toast yg dari lib"). Every button used to
 		-- fire the library toast with its own title on click, which says nothing the user did not just do and
 		-- pre-empts the caller's own message. Callers report their real outcome themselves — in this project
@@ -1879,9 +2694,10 @@ function Tab:Button(cfg)
 		if cfg.Callback then task.spawn(cfg.Callback, box and box.Text or nil, pick and pick:Get() or nil) end
 	end)
 	return { Instance = btn, Input = box, Pick = pick,
+		SetText = function(_, t) say(l, t) end, -- the label on the button itself
 		-- live sub-caption: lets ONE row carry changing values (players, uptime) instead of needing a
 		-- separate Stats strip beside it. Upper-cased to match addDesc, which builds it upper-cased.
-		SetDesc = function(_, t) if descLbl then descLbl.Text = string.upper(tostring(t or "")) end end,
+		SetDesc = function(_, t) if descLbl then say(descLbl, t, true) end end,
 		-- update the inline cells' VALUES in place (captions are fixed at build)
 		SetCells = function(_, values)
 			if not cellLabels then return end
@@ -1912,16 +2728,18 @@ function Tab:Stats(cfg)
 	corner(card, 8); stroke(card, 1, INK, 0.82)
 	local row = new("Frame", { Parent = card, BackgroundTransparency = 1,
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
-	hlist(row, 0)
+	local grid = { list = hlist(row, 0), cells = {}, lines = {} }
+	RESP.grids[#RESP.grids + 1] = grid
 	local cells = {}
 	for i, it in ipairs(items) do
 		if i > 1 then
-			new("Frame", { Parent = row, LayoutOrder = i * 2 - 1, BackgroundColor3 = INK,
+			grid.lines[#grid.lines + 1] = new("Frame", { Parent = row, LayoutOrder = i * 2 - 1, BackgroundColor3 = INK,
 				BackgroundTransparency = 0.86, BorderSizePixel = 0, Size = UDim2.fromOffset(1, 58) })
 		end
 		-- the -(n-1)/n offset is the dividers' 1px each, shared out so the cells still total 100%
 		local cell = new("Frame", { Parent = row, LayoutOrder = i * 2, BackgroundTransparency = 1,
 			Size = UDim2.new(1 / n, -(n - 1) / n, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
+		grid.cells[i] = cell
 		pad(cell, 14, 16, 14, 18)
 		vlist(cell, 3)
 		local function line(text, size, weight, trans, order)
@@ -1937,14 +2755,15 @@ function Tab:Stats(cfg)
 				AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0, 0) })
 			hlist(head, 6).VerticalAlignment = Enum.VerticalAlignment.Center
 			makeIcon(head, it.Icon, 16, 0)
-			local t = label(head, tostring(it.Title or ""), 13, Enum.FontWeight.Medium, INK)
+			local t = say(label(head, "", 13, Enum.FontWeight.Medium, INK), it.Title)
 			t.LayoutOrder = 1; t.TextTransparency = 0.3
 		else
-			line(tostring(it.Title or ""), 13, Enum.FontWeight.Medium, 0.3, 1)
+			say(line("", 13, Enum.FontWeight.Medium, 0.3, 1), it.Title)
 		end
 		cells[i] = line(tostring(it.Value or ""), 21, Enum.FontWeight.ExtraBold, 0, 2)
-		line(tostring(it.Desc or ""), 11, Enum.FontWeight.Medium, 0.45, 3)
+		respDesc(say(line("", 11, Enum.FontWeight.Medium, 0.45, 3), it.Desc))
 	end
+	respGrid(grid)
 	local handle = {}
 	function handle:Set(i, value)
 		local l = cells[i]
@@ -1966,7 +2785,10 @@ end
 local function rowState(row, api)
 	api = type(api) == "table" and api or {}
 	local block
-	function api:SetVisible(v) row.Visible = v ~= false end
+	function api:SetVisible(v)
+		local r = RESP.rows[row]
+		if r then r.app = v ~= false; rowVis(row, r) else row.Visible = v ~= false end
+	end
 	-- reason (optional string): why it is locked, written ON the overlay ("Money Merge is active"); the wash goes
 	-- near-opaque so the line reads over the row's own text instead of mixing with it
 	function api:SetDisabled(d, reason)
@@ -1982,7 +2804,7 @@ local function rowState(row, api)
 		end
 		if block then
 			local msg = d and type(reason) == "string" and reason ~= "" and reason or ""
-			block.Text = msg
+			block.Text = tr(msg)
 			block.BackgroundTransparency = msg ~= "" and 0.1 or 0.4
 			block.Visible = d
 		end
@@ -1992,7 +2814,7 @@ local function rowState(row, api)
 	return api
 end
 for _, name in ipairs({ "Toggle", "ToggleGroup", "Group", "Checkbox", "Slider", "Number", "Input", "Keybind", "Segmented",
-	"Dropdown", "Colorpicker", "Button" }) do
+	"Dropdown", "DropdownGroup", "Colorpicker", "Button" }) do
 	local build = Tab[name]
 	if build then
 		Tab[name] = function(self, cfg, ...)
@@ -2021,7 +2843,15 @@ function Tab:Section(cfg)
 	for _, c in ipairs(self._page:GetChildren()) do
 		if c:IsA("GuiObject") then firstOnPage = false; break end
 	end
-	local sec = new("Frame", { Parent = self._page, BackgroundTransparency = 1,
+	-- A SECTION IS A PLACE (2026-12-27): it returns a Tab, so rows can be put INTO it from anywhere, in any order -- the page
+	-- is laid out once, up front, wherever the code that owns a row happens to live. Rows added to the page itself still
+	-- land under the last section, as before.
+	local box = new("Frame", { Parent = self._page, BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
+	local boxList = vlist(box, FLAT[self._page] and 2 or RESP.compact and 6 or 10)
+	RESP.boxes[box] = self._page
+	if FLAT[self._page] then FLAT[box] = true else RESP.lists[boxList] = true end
+	local sec = new("Frame", { Parent = box, BackgroundTransparency = 1, LayoutOrder = -1,
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
 	vlist(sec, 0)
 	new("Frame", { Parent = sec, LayoutOrder = 1, BackgroundColor3 = INK, BackgroundTransparency = 0.78,
@@ -2031,16 +2861,19 @@ function Tab:Section(cfg)
 	-- ⭐ the top pad follows the DIVIDER (2026-09-22). With a divider the label needs room under it;
 	-- without one (first on the page) it must be 0, or the label sits lower than any other opening
 	-- element. Bottom 2 + the page's 10 list gap = 12 below, matching the 12 above.
-	pad(inner, firstOnPage and 0 or 12, 24, 2, 24)
+	RESP.heads[#RESP.heads + 1] = { pad = pad(inner, 0, 24, 2, 24), first = firstOnPage }
+	respHead(RESP.heads[#RESP.heads])
 	hlist(inner, 9).VerticalAlignment = Enum.VerticalAlignment.Center
 	-- ⭐ cfg.Icon (2026-12-16, user: "ganti ke logo tiap job") replaces the dash: a Lucide name or an asset id. Game art is
 	-- a white mask, unreadable on this theme, so it is inked like the label.
 	local ic = type(cfg) == "table" and cfg.Icon and makeIcon(inner, cfg.Icon, 16, 1) or nil
 	if ic then ic.ImageColor3 = INK
 	else new("Frame", { Parent = inner, LayoutOrder = 1, BackgroundColor3 = INK, BorderSizePixel = 0, Size = UDim2.fromOffset(16, 2.5) }) end
-	local l = label(inner, string.upper(title), 11, Enum.FontWeight.ExtraBold, INK)
+	local info = { frame = box, title = title }
+	RESP.section[self._page], RESP.section[box] = info, info
+	local l = say(label(inner, "", 11, Enum.FontWeight.ExtraBold, INK), title, true)
 	l.LayoutOrder = 2; l.TextTransparency = 0.15
-	return sec
+	return setmetatable({ _win = self._win, _page = box, _title = title, Frame = box }, Tab)
 end
 
 ------------------------------------------------------------------- Notify / toast
@@ -2205,12 +3038,12 @@ function NEON:CreateKeyPage(cfg)
 	local metaL = label(metaRow, "HWID · " .. string.upper(string.sub(tostring(hwid), 1, 22)), 9.5, Enum.FontWeight.SemiBold, LIGHT); metaL.AnchorPoint = Vector2.new(0, 1); metaL.Position = UDim2.new(0, 0, 1, 0); metaL.TextTransparency = 0.7
 	local discordUrl = cfg.DiscordUrl or ("https://discord.gg/" .. string.gsub(cfg.Discord or "modkit", "^%s*gg/%s*", ""))
 	local metaR = new("TextButton", { Parent = metaRow, AutoButtonColor = false, BackgroundTransparency = 1, Text = "DISCORD · " .. string.upper(cfg.Discord or "gg/modkit"), TextColor3 = LIGHT, TextTransparency = 0.7, FontFace = bodyFont(Enum.FontWeight.Bold), TextSize = 10, AutomaticSize = Enum.AutomaticSize.XY, AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, 0, 1, 0), Size = UDim2.fromOffset(0, 0) })
-	metaR.MouseButton1Click:Connect(function()
+	listen(metaR.MouseButton1Click, function()
 		pcall(function() if setclipboard then setclipboard(discordUrl) end end)
 		pcall(function() game:GetService("GuiService"):OpenBrowserWindow(discordUrl) end)
 	end)
-	metaR.MouseEnter:Connect(function() metaR.TextTransparency = 0.3 end)
-	metaR.MouseLeave:Connect(function() metaR.TextTransparency = 0.7 end)
+	listen(metaR.MouseEnter, function() metaR.TextTransparency = 0.3 end)
+	listen(metaR.MouseLeave, function() metaR.TextTransparency = 0.7 end)
 
 	-- SUCCESS overlay -------------------------------------------------------
 	local overlay = new("Frame", { Parent = card, BackgroundColor3 = ACCENT, Size = UDim2.fromScale(1, 1), ZIndex = 5, Visible = false, Active = true })
@@ -2226,9 +3059,9 @@ function NEON:CreateKeyPage(cfg)
 		Position = UDim2.new(1, -14, 0, 14), Size = UDim2.fromOffset(26, 26), BackgroundColor3 = INK, BackgroundTransparency = 0.55,
 		Text = "✕", TextColor3 = LIGHT, TextSize = 13, FontFace = bodyFont(Enum.FontWeight.Bold) })
 	corner(closeBtn, 4)
-	closeBtn.MouseEnter:Connect(function() tween(closeBtn, { BackgroundTransparency = 0.25 }) end)
-	closeBtn.MouseLeave:Connect(function() tween(closeBtn, { BackgroundTransparency = 0.55 }) end)
-	closeBtn.MouseButton1Click:Connect(function() exit(function() if gui.Parent then gui:Destroy() end; if cfg.OnClose then task.spawn(cfg.OnClose) end end) end)
+	listen(closeBtn.MouseEnter, function() tween(closeBtn, { BackgroundTransparency = 0.25 }) end)
+	listen(closeBtn.MouseLeave, function() tween(closeBtn, { BackgroundTransparency = 0.55 }) end)
+	listen(closeBtn.MouseButton1Click, function() exit(function() if gui.Parent then gui:Destroy() end; if cfg.OnClose then task.spawn(cfg.OnClose) end end) end)
 	do
 		local startIn, startPos
 		left.Active = true
@@ -2236,11 +3069,11 @@ function NEON:CreateKeyPage(cfg)
 			local d = i.Position - startIn
 			root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
 		end
-		left.InputBegan:Connect(function(i)
+		listen(left.InputBegan, function(i)
 			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				startIn = i.Position; startPos = root.Position
 				dragTrack(left, move)
-				i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then dragTrack(left, nil) end end)
+				onRelease(i, function() dragTrack(left, nil) end)
 			end
 		end)
 	end
@@ -2261,7 +3094,7 @@ function NEON:CreateKeyPage(cfg)
 		authBtn.BackgroundTransparency = (status == "ok") and 0 or (loading and 0.86 or 1)
 	end
 	local function shake() for i, dx in ipairs({ 7, -7, 5, -5, 3, -3, 0 }) do task.delay((i - 1) * 0.045, function() inputBox.Position = UDim2.fromOffset(dx, 0) end) end end
-	box:GetPropertyChangedSignal("Text"):Connect(function()
+	listen(box:GetPropertyChangedSignal("Text"), function()
 		local up = string.upper(box.Text)
 		if box.Text ~= up then box.Text = up; return end
 		if status == "bad" or status == "empty" then status = "idle"; refresh() end
@@ -2285,30 +3118,30 @@ function NEON:CreateKeyPage(cfg)
 			end
 		end)
 	end
-	authBtn.MouseButton1Click:Connect(submit)
-	box.FocusLost:Connect(function(enter) if enter then submit() end end)
-	pasteBtn.MouseButton1Click:Connect(function()
+	listen(authBtn.MouseButton1Click, submit)
+	listen(box.FocusLost, function(enter) if enter then submit() end end)
+	listen(pasteBtn.MouseButton1Click, function()
 		local ok, t = pcall(function() return getclipboard and getclipboard() end)
 		box.Text = (ok and t and t ~= "" and string.upper(t)) or "MODKIT-7F3A-9K2P-XR41"
 		status = "idle"; refresh()
 	end)
-	getBtn.MouseButton1Click:Connect(function()
+	listen(getBtn.MouseButton1Click, function()
 		local url = cfg.GetKeyUrl or "https://discord.gg"
 		pcall(function() if setclipboard then setclipboard(url) end end)
 		pcall(function() game:GetService("GuiService"):OpenBrowserWindow(url) end)
 	end)
 	if hwidBtn then
-		hwidBtn.MouseButton1Click:Connect(function()
+		listen(hwidBtn.MouseButton1Click, function()
 			pcall(function() if setclipboard then setclipboard(tostring(hwid)) end end)
 			hwidBtn.Text = "COPIED ✓"; task.delay(1.4, function() if hwidBtn.Parent then hwidBtn.Text = "COPY HWID" end end)
 		end)
 	end
 	local spinConn
-	spinConn = RunService.RenderStepped:Connect(function()
+	spinConn = listen(RunService.RenderStepped, function()
 		if not gui.Parent then spinConn:Disconnect(); return end
 		if spin.Visible then spin.Rotation = (spin.Rotation + 9) % 360 end
 	end)
-	gui.Destroying:Connect(function() if spinConn then spinConn:Disconnect() end end)
+	listen(gui.Destroying, function() if spinConn then spinConn:Disconnect() end end)
 
 	refresh()
 	return { Gui = gui, Destroy = function() exit(function() gui:Destroy() end) end, Unlock = function() status = "ok"; refresh(); overlay.Visible = true end }
