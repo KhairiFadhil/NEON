@@ -203,6 +203,7 @@ for c in string.gmatch("ES MX AR CO PE VE CL EC GT CU BO DO HN PY SV NI CR PA UY
 for c in string.gmatch("SA AE EG MA DZ TN IQ JO KW LB LY OM QA SY YE BH SD PS", "%a+") do REGIONS[c] = "ar" end
 local CTRL_H, CTRL_R, CTRL_REST, CTRL_HOVER = 34, 8, 0.9, 0.83
 local TWEEN = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local ZOOM_MIN = 0.35 -- smallest Size/grip factor; below this the rows stop being readable
 -- ⭐ ONE TWEEN PER INSTANCE: cancel and destroy the one still running before starting the next.
 -- The old one-liner threw the handle away, so a mouse swept across N rows left N live Tweens racing on
 -- the same property until GC and whichever finished LAST won — a fast enter/leave could settle on the
@@ -605,9 +606,17 @@ function NEON:CreateWindow(cfg)
 			-- MIN_W still wins on a truly narrow phone, and the scale line below still measures against the
 			-- REAL room, so a panel can never overflow -- it just stops claiming the whole display.
 			local want = math.max(math.min(room, vp.X * FILL), MIN_W)
+			-- ⭐ `target` is the ON-SCREEN width being asked for, and the `target / w` term is what makes a grip
+			-- or Size row below 100% actually shrink the panel (2026-12-28, user "di mobile udah di 60% ga bisa
+			-- ngecilin lagi"). MIN_W is a LAYOUT floor -- w may not go under it or the rows break -- so once the
+			-- asked width falls below it the SCALE has to carry the rest. Without this term w stopped at MIN_W
+			-- with scale pinned at 1, so on a 640-wide phone the panel bottomed out at 380px = 59% of the screen
+			-- and every lower setting did nothing. For an unzoomed panel target == w, so the term is a no-op and
+			-- the automatic sizing above is untouched.
+			local target = math.min(W * (zoom or base), want)
 			scale = math.max(base, zoom or base)
-			w = math.clamp(math.min(W * (zoom or base), want) / scale, MIN_W, W)
-			scale = math.min(scale, room / w) -- narrower than MIN_W: only now does the text shrink
+			w = math.clamp(target / scale, MIN_W, W)
+			scale = math.min(scale, room / w, target / w) -- under MIN_W: only now does the text shrink
 			listH = math.clamp((vp.Y - EDGE * 2) / scale - 154, 96, LIST_H) -- 154 = compact nav + status + tabs + footer
 		end
 		w = math.floor(w)
@@ -985,7 +994,7 @@ function NEON:CreateWindow(cfg)
 		local startInput, startScale
 		local function move(i)
 			local d = i.Position - startInput
-			win._zoom = math.clamp(startScale + (d.X + d.Y) / 1500, 0.6, 1.8) -- zooms; under 0.9 it narrows instead
+			win._zoom = math.clamp(startScale + (d.X + d.Y) / 1500, ZOOM_MIN, 1.8) -- zooms; under 0.9 it narrows, then scales
 			autofit(true)
 		end
 		listen(resizeH.InputBegan, function(i)
@@ -1427,7 +1436,9 @@ function NEON:SetAccent(accent)
 	self:_pref("accent", accent:ToHex())
 end
 function NEON:SetSize(factor) -- 1 = automatic
-	self._zoom = factor ~= 1 and math.clamp(factor, 0.6, 1.8) or nil
+	-- ⭐ FLOOR 0.35, was 0.6 (2026-12-28). A phone's screen is ~640 wide while `zoom` is a factor of W (772), so
+	-- the old minimum still drew a 463px panel -- 72% of that phone -- and the Size row simply stopped there.
+	self._zoom = factor ~= 1 and math.clamp(factor, ZOOM_MIN, 1.8) or nil
 	self._autofit()
 	self:_pref("zoom", self._zoom)
 end
@@ -2570,7 +2581,7 @@ function Tab:_menuSettings()
 	self:Colorpicker{ Title = "Theme", Swatches = THEMES, Default = string.upper(ACCENT:ToHex()),
 		Callback = function(c) win:SetAccent(c) end }
 	self:Language()
-	win._sizeRow = self:Number{ Title = "Size", Min = 60, Max = 180, Step = 5, Suffix = "%",
+	win._sizeRow = self:Number{ Title = "Size", Min = math.floor(ZOOM_MIN * 100 + 0.5), Max = 180, Step = 5, Suffix = "%",
 		Default = math.floor((win._zoom or 1) * 100 + 0.5), Callback = function(n) win:SetSize(n / 100) end }
 	self:Toggle{ Title = "Floating Button", Desc = "Close the menu into a small button", Default = win._useFab,
 		Callback = function(on) win:SetMenuButton(on) end }
