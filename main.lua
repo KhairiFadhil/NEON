@@ -604,10 +604,10 @@ function NEON:CreateWindow(cfg)
 	win._scale = new("UIScale", { Parent = panel, Scale = cfg.Scale or 1 })
 	-- RESPONSIVE FIT. Big screen: uniform scale, exactly as before. Once that would push the text under 90%, switch to
 	-- the compact layout: text stays at full size, the panel narrows and the list takes the height that is left.
-	-- FILL = the most of a small screen's width the panel may take; NOTCH = the same for the minimised pill.
-	-- Both are ON-SCREEN fractions (2026-12-28); without them compact mode took every pixel it was offered.
-	local COMPACT_AT, MIN_W, EDGE, FILL, NOTCH = 0.9, 380, 12, 0.84, 0.46
-	win._w, win._minW, win._searchW = W, 392, 210
+	-- FILL = the most of a small screen's width the panel may take, an ON-SCREEN fraction (2026-12-28); without it compact
+	-- mode took every pixel it was offered.
+	local COMPACT_AT, MIN_W, EDGE, FILL = 0.9, 380, 12, 0.84
+	win._w, win._minW, win._searchW, win._min = W, 392, 210, false
 	local function autofit(gripping)
 		local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
 		if vp.X < 50 or vp.Y < 50 or not win._footer then return end
@@ -641,12 +641,16 @@ function NEON:CreateWindow(cfg)
 		end
 		w = math.floor(w)
 		win._w, win._scrollMaxH = w, math.floor(listH)
-		-- ⭐ the pill is sized in PANEL space but drawn at `scale`, so its cap has to be an ON-SCREEN one: a flat
-		-- 392 was 56% of a 700-wide screen (user 2026-12-28 "notch di atas pas minimize, di screen kecil gede
-		-- banget"). 240 is the floor -- the header row (menu, title, search) still fits at that width.
-		win._minW = math.floor(math.clamp(math.min(392, vp.X * NOTCH / scale, (vp.X - EDGE * 2) / scale), 240, 392))
+		-- THE PILL HAS ITS OWN SIZE (user 2026-12-29 "notch kek kecil aja gitu tapi ui yg nyesuain"). On anything small or with a
+		-- touch screen (big phones, cloud phones and tablets have a PC-sized viewport) it is a fixed small one, and what is in it
+		-- is laid out for that (_setMinStyle). The menu's Size setting does not reach it: _pillK, not the menu's scale.
+		RESP.pill = compact or UserInputService.TouchEnabled == true
+		win._openK, win._pillK = scale, RESP.pill and base or scale
+		win._minY = RESP.pill and 6 or 20
+		win._minW = RESP.pill and math.floor(math.clamp(vp.X * 0.3 / base, 160, 210))
+			or math.floor(math.clamp(math.min(vp.X * 0.46, vp.X - EDGE * 2) / scale, 220, 392))
 		RESP.compact, RESP.narrow = compact, compact and w < 600
-		win._scale.Scale = scale
+		win._scale.Scale = win._min and win._pillK or scale
 		for _, t in ipairs({ RESP.rows, RESP.descs, RESP.left, RESP.panels, RESP.boxes, RESP.lists, TEXTS }) do -- forget what the caller destroyed
 			for o in pairs(t) do if not o:IsDescendantOf(gui) then t[o] = nil end end
 		end
@@ -655,7 +659,6 @@ function NEON:CreateWindow(cfg)
 		for _, g in ipairs(RESP.grids) do respGrid(g) end
 		for _, h in ipairs(RESP.heads) do respHead(h) end
 		win:_respChrome()
-		win._bodyH = nil -- re-measured on the next expand
 		if not gripping then
 			if not win._dragged then
 				win._restorePos = compact and UDim2.fromOffset(math.max(0, math.floor((vp.X - w * scale) / 2)), EDGE)
@@ -666,22 +669,22 @@ function NEON:CreateWindow(cfg)
 					math.clamp(pos.Y.Offset, 0, math.max(0, vp.Y - 64)))
 			end
 		end
-		if not win._accordion then
-			panel.Size = UDim2.new(0, win._min and win._minW or w, 0, 0)
-			if not win._min and not gripping then tween(panel, { Position = win._restorePos }, TweenInfo.new(0)) end
-		end
+		panel.Size = UDim2.new(0, win._min and win._minW or w, 0, 0)
+		if not win._min and not gripping then tween(panel, { Position = win._restorePos }, TweenInfo.new(0)) end
 	end
 	-- the minimised pill stays centred when the viewport or zoom changes (window resized / restored): its
 	-- spot used to be an absolute offset computed once. Drag is off while minimised, so centring is always right.
-	local function centerMin()
-		if not win._min or win._accordion then return end
+	function win._pillPos()
 		-- the VIEWPORT width, not the ScreenGui's AbsoluteSize: that one lags the resize (measured: still 800
 		-- with the viewport already 1920, so the pill centred on the old width). The gui ignores the inset,
 		-- so its width IS the viewport's.
 		local cam = workspace.CurrentCamera
 		local w = (cam and cam.ViewportSize.X) or 0
 		if w <= 0 then w = (panel.Parent and panel.Parent.AbsoluteSize.X) or 1280 end
-		panel.Position = UDim2.fromOffset(math.floor((w - win._minW * win._scale.Scale) / 2), 20)
+		return UDim2.fromOffset(math.floor((w - win._minW * win._pillK) / 2), win._minY) -- the on-screen (scaled) width
+	end
+	local function centerMin()
+		if win._min and not win._covered then panel.Position = win._pillPos() end -- under the sheet it is parked off screen
 	end
 	listen(win._scale:GetPropertyChangedSignal("Scale"), centerMin)
 	if workspace.CurrentCamera then
@@ -743,18 +746,7 @@ function NEON:CreateWindow(cfg)
 		moveH.Visible = show; resizeH.Visible = show
 		moveH.Position = UDim2.fromOffset(px + s.X / 2, py + s.Y - 7)
 		resizeH.Position = UDim2.fromOffset(px + s.X, py + s.Y)
-		-- when maximized and not mid-accordion: the body must auto-size so it shrinks with the
-		-- list. Force it back if an interrupted accordion left it fixed (the stuck-tall-height /
-		-- footer-gap bug), then keep the list height matched to the active tab's content.
-		if not win._min and not win._accordion then
-			local b = win._body
-			-- AutomaticSize treats Size.Offset as a MINIMUM, so the accordion's leftover fixed
-			-- height pins the body tall. Clear it so the body shrinks to its content.
-			if b and (b.AutomaticSize ~= Enum.AutomaticSize.Y or b.Size.Y.Offset ~= 0) then
-				b.AutomaticSize = Enum.AutomaticSize.Y
-				b.Size = UDim2.new(1, 0, 0, 0)
-				b.ClipsDescendants = false
-			end
+		if not win._min then -- keep the list height matched to the active tab's content
 			if win._fitScroll then win._fitScroll() end
 		end
 	end)
@@ -767,6 +759,7 @@ function NEON:CreateWindow(cfg)
 	local navL = new("Frame", { Parent = nav, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.new(0, 36, 0.5, 0), AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0,0) })
 	hlist(navL, 16).VerticalAlignment = Enum.VerticalAlignment.Center
+	win._navS = new("UIScale", { Parent = navL, Scale = 1 }) -- burger + title shrink together in the small pill
 	-- hamburger / minimize glyph
 	local burger = new("TextButton", { Parent = navL, LayoutOrder = 1, BackgroundTransparency = 1,
 		Text = "", Size = UDim2.fromOffset(28, 24), AutoButtonColor = false })
@@ -881,7 +874,13 @@ function NEON:CreateWindow(cfg)
 	subArrow.AnchorPoint = Vector2.new(1, 0.5); subArrow.Position = UDim2.new(1, -22, 0.5, 0); subArrow.Visible = false
 	win._subL, win._subArrow, win._stripBtn, win._gear, win._gearIcon = subL, subArrow, stripBtn, gear, gi
 	win._gearOn = cfg.Settings ~= false
-	listen(stripBtn.MouseButton1Click, function() if win._min then win:_toggleMin() end end)
+	-- the small pill is one target: its header opens the menu too, not only the burger in it
+	local navBtn = new("TextButton", { Parent = nav, BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		Size = UDim2.fromScale(1, 1), ZIndex = 5, Visible = false })
+	win._navBtn = navBtn
+	for _, b in ipairs({ stripBtn, navBtn }) do
+		listen(b.MouseButton1Click, function() if win._min then win:SetOpen(true) end end)
+	end
 	listen(gear.MouseButton1Click, function() win:_toggleSettings() end)
 	listen(gear.MouseEnter, function() win._gearHover = true; win:_gearStyle() end)
 	listen(gear.MouseLeave, function() win._gearHover = false; win:_gearStyle() end)
@@ -1036,7 +1035,7 @@ function NEON:CreateWindow(cfg)
 		end)
 	end
 	listen(burger.MouseButton1Click, function()
-		if win._useFab then win:SetOpen(false) else win:_toggleMin() end
+		win:SetOpen(not win:IsOpen())
 	end)
 
 	-- MENU BUTTON: what the closed menu becomes when the user prefers it over the pill. Drag to place, tap to open.
@@ -1159,8 +1158,8 @@ function NEON:CreateWindow(cfg)
 		win:_setMinStyle(true, TweenInfo.new(0))   -- apply minimized styling instantly
 		-- fab.Visible has to be set BEFORE _placeFab, which reads it to match the shadow
 		if win._useFab then panel.Visible = false; fab.Visible = true; win._placeFab() end
-		local vpx = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.X) or 1280
-		restPos = UDim2.fromOffset(math.floor((vpx - win._minW * win._scale.Scale) / 2), 20)   -- the on-screen (scaled) width
+		win._scale.Scale = win._pillK
+		restPos = win._pillPos()
 	end
 	panel.Position = UDim2.fromOffset(restPos.X.Offset, restPos.Y.Offset - 64)   -- start above the rest spot
 	tween(panel, { Position = restPos }, TweenInfo.new(0.55, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
@@ -1175,10 +1174,12 @@ function NEON:_respChrome()
 		self._nav.Size = UDim2.new(1, 0, 0, c and 48 or 64)
 		self._navL.Position = UDim2.new(0, c and 20 or 36, 0.5, 0)
 		self._sub.Size = UDim2.new(1, 0, 0, c and 36 or 48)
+	else
+		self:_setMinStyle(true, INSTANT) -- the pill has a small size too
 	end
 	self._tabStrip.Size = UDim2.new(1, 0, 0, c and 40 or 46)
 	if self._searchWrap then
-		local used = self._navL.Position.X.Offset + self._navL.AbsoluteSize.X / math.max(self._scale.Scale, 0.01)
+		local used = self._navL.Position.X.Offset + self._navL.AbsoluteSize.X / math.max(self._scale.Scale * self._navS.Scale, 0.01)
 		self._searchW = math.clamp(self._w - used - 30, 90, 210)
 		if self._searchOpen then self._searchWrap.Size = UDim2.fromOffset(self._searchW, 32) end
 	end
@@ -1238,60 +1239,23 @@ end
 function NEON:_setMinStyle(min, ti)
 	if self._searchWrap then self._searchWrap.Visible = not min end
 	local c = RESP.compact
+	local small = min and RESP.pill     -- 22 + 20 high instead of 48 + 40
 	local ink = min and ACCENT or INK   -- substrip text/fill flips ink <-> aqua
-	tween(self._nav, { Size = UDim2.new(1, 0, 0, (min or c) and 48 or 64) }, ti)          -- title padding shrinks
-	tween(self._navL, { Position = UDim2.new(0, min and 22 or c and 20 or 36, 0.5, 0) }, ti)
+	tween(self._nav, { Size = UDim2.new(1, 0, 0, small and 22 or (min or c) and 48 or 64) }, ti)          -- title padding shrinks
+	tween(self._navL, { Position = UDim2.new(0, small and 10 or min and 22 or c and 20 or 36, 0.5, 0) }, ti)
+	tween(self._navS, { Scale = small and 0.55 or 1 }, ti)
+	tween(self._subL, { Position = UDim2.fromOffset(small and 10 or 20, 0), Size = UDim2.new(1, small and -34 or -90, 1, 0) }, ti)
+	self._subArrow.Position, self._subArrow.Size = UDim2.new(1, small and -8 or -22, 0.5, 0), UDim2.fromOffset(small and 12 or 16, small and 12 or 16)
+	self._ses.TextSize = small and 10 or 11
+	self._navBtn.Visible = small and true or false
 	self._stripBtn.Visible, self._subArrow.Visible, self._gear.Visible = min, min, self._gearOn and not min
 	tween(self._subArrow, { ImageColor3 = ink }, ti)
 	tween(self._sub, { BackgroundColor3 = min and INK or ACCENT,
-		Size = UDim2.new(1, 0, 0, min and 40 or c and 36 or 48) }, ti)                         -- substrip inverts colour
+		Size = UDim2.new(1, 0, 0, small and 20 or min and 40 or c and 36 or 48) }, ti)                         -- substrip inverts colour
 	for _, b in ipairs(self._subBorders) do tween(b, { BackgroundTransparency = min and 1 or 0 }, ti) end
 	for _, e in ipairs(self._subInkText) do tween(e, { TextColor3 = ink }, ti) end
 	for _, e in ipairs(self._subInkFill) do tween(e, { BackgroundColor3 = ink }, ti) end
 	tween(self._avatarStroke, { Color = ink }, ti)
-end
-
-function NEON:_toggleMin()
-	local panel, body = self._panel, self._body
-	if self._closePopup then self._closePopup(); self._openDropdown = nil; self._closePopup = nil end
-	self._accordion = true   -- suppress the Heartbeat's body auto-size restore while animating
-	self._min = not self._min
-	local DUR = 0.34
-	local EASE = TweenInfo.new(DUR, Enum.EasingStyle.Cubic, Enum.EasingDirection.Out)
-	self:_setMinStyle(self._min, EASE)
-	if self._min then
-		-- accordion: freeze the body's live height, then tween it shut (panel auto-follows)
-		self._bodyH = body.AbsoluteSize.Y
-		body.AutomaticSize = Enum.AutomaticSize.None
-		body.ClipsDescendants = true
-		body.Size = UDim2.new(1, 0, 0, self._bodyH)
-		tween(body, { Size = UDim2.new(1, 0, 0, 0) }, EASE)
-		local w = self._minW
-		self._restorePos = self._restorePos or panel.Position
-		local dispW = w * self._scale.Scale   -- centred using the on-screen (scaled) width
-		tween(panel, { Size = UDim2.new(0, w, 0, 0),
-			Position = UDim2.fromOffset(math.floor((((workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.X) or panel.Parent.AbsoluteSize.X) - dispW) / 2), 20) }, EASE)
-		task.delay(DUR, function() if self._min then body.Visible = false end; self._accordion = false end)
-	else
-		body.ClipsDescendants = true
-		local targetH = self._bodyH
-		if not targetH or targetH <= 0 then   -- never captured (e.g. started minimized): measure it
-			body.AutomaticSize = Enum.AutomaticSize.Y
-			body.Size = UDim2.new(1, 0, 0, 0)
-			task.wait()
-			targetH = body.AbsoluteSize.Y
-		end
-		body.AutomaticSize = Enum.AutomaticSize.None
-		body.Size = UDim2.new(1, 0, 0, 0)
-		body.Visible = true
-		self._bodyH = targetH
-		tween(body, { Size = UDim2.new(1, 0, 0, targetH) }, EASE)  -- accordion open
-		tween(panel, { Size = UDim2.new(0, self._w, 0, 0), Position = self._restorePos }, EASE)
-		task.delay(DUR, function()
-			if not self._min then body.AutomaticSize = Enum.AutomaticSize.Y; body.Size = UDim2.new(1, 0, 0, 0); body.ClipsDescendants = false end
-			self._accordion = false
-		end)
-	end
 end
 
 function NEON:_refreshCount()
@@ -1536,33 +1500,24 @@ function NEON:IsOpen()
 	if self._morph ~= nil then return self._morph end -- on its way: the answer is where it is going
 	return self._panel.Visible and not self._min
 end
--- MENU <-> BUTTON. The panel is never resized: a plain sheet (the shell) covers it, shrinks into the button and turns its
--- colour while the button's glyph fades in; opening runs the same way back. Shrinking the panel itself showed a corner of
--- its own header (burger and search icon on top of each other) for the last half of every close, and an interrupted tween
--- could leave the panel at the wrong size or place (2026-12-28).
+-- MENU <-> BUTTON or PILL. The panel is never resized in sight: a plain sheet (the shell) covers it, moves to the new shape
+-- and lifts. Shrinking the panel itself showed a corner of its own header for the last half of every close, and an
+-- interrupted tween could leave it at the wrong size or place (2026-12-28). The pill did it that way until 2026-12-29 (user
+-- "pas morph ke notch ngelag banget"): width, scale and body height moved every frame for 0.34 s, so every row and every text
+-- of the open tab was laid out and drawn again ~20 times. Now the panel changes shape once, off screen, under the sheet.
 -- self._morph = where it is going (true = menu), nil at rest. self._covered = the shell stands in for the panel, so a
 -- second press turns around from the shell's current size instead of starting over.
 function NEON:SetOpen(open)
 	if self._closePopup then self:_closeAnyPopup() end
 	open = open and true or false
-	if not open and not self._useFab then
-		if not self._min then self:_toggleMin() end
-		return
-	end
 	if self._morph == open then return end
 	local panel, fab, shell, body = self._panel, self._fab, self._shell, self._body
-	if self._morph == nil and open and panel.Visible then -- already on screen: only the pill has something to open
-		if self._min and not self._accordion then self:_toggleMin() end
-		return
-	end
+	-- the panel is in plain sight and already has the wanted shape
+	local there = panel.Visible and not self._covered and self._min ~= open and (open or not self._useFab)
+	if there and self._morph == nil then return end
 	self._morph, self._morphTok = open, (self._morphTok or 0) + 1
 	local tok = self._morphTok
 	local function later(t, f) task.delay(t, function() if self._morphTok == tok then f() end end) end
-	local function showButton()
-		shell.Visible, panel.Visible = false, false
-		fab.Visible, self._fabShadow.Visible = true, true
-		self._covered, self._morph = false, nil
-	end
 	local function go(size, pos, colour, radius, glyphFade)
 		tween(shell, { Size = size, Position = pos, BackgroundColor3 = colour, BackgroundTransparency = 0 }, MORPH)
 		tween(self._shellCorner, { CornerRadius = UDim.new(0, radius) }, MORPH)
@@ -1573,51 +1528,63 @@ function NEON:SetOpen(open)
 		self._shellCorner.CornerRadius, self._shellGlyph[self._shellFade] = UDim.new(0, radius), glyphFade
 		shell.Visible = true
 	end
-	if open then
-		local function reveal()
-			self._covered = false
-			panel.Position = self._restorePos
-			tween(panel, { Position = self._restorePos }, INSTANT)
-			tween(shell, { BackgroundTransparency = 1 }, COVER)
-			later(COVER.Time, function() shell.Visible = false; self._morph = nil end)
+	local function reveal() -- the panel has its shape: put it in place and lift the sheet
+		self._covered = false
+		local at = self._min and self._pillPos() or self._restorePos
+		panel.Position = at
+		tween(panel, { Position = at }, INSTANT)
+		tween(shell, { BackgroundTransparency = 1 }, COVER)
+		later(COVER.Time, function() shell.Visible = false; self._morph = nil end)
+	end
+	local function reshape(min) -- off screen for one frame, so the shell goes to the size the panel really has
+		self._covered = true
+		if self._min ~= min then
+			self._min = min
+			self:_setMinStyle(min, INSTANT)
+			self._scale.Scale = min and self._pillK or self._openK
+			body.Visible = not min
+			if not min then body.ClipsDescendants, body.AutomaticSize, body.Size = false, Enum.AutomaticSize.Y, UDim2.new(1, 0, 0, 0) end
 		end
-		if shell.Visible and not self._covered then reveal(); return end -- turned around before the menu was gone
-		if not self._covered then dress(fab.Size, fab.Position, INK, 24, 0, 0); self._covered = true end
-		fab.Visible, self._fabShadow.Visible = false, false
-		if self._min then -- opening a menu that was closed as a pill (or started minimised): full size at once, under cover
-			self._min, self._accordion = false, false
-			self:_setMinStyle(false, INSTANT)
-			body.Visible, body.ClipsDescendants, body.AutomaticSize, body.Size = true, false, Enum.AutomaticSize.Y, UDim2.new(1, 0, 0, 0)
-		end
-		-- laid out off screen for one frame, so the shell grows to the height the menu really has
-		panel.Size, panel.Position = UDim2.new(0, self._w, 0, 0), UDim2.fromOffset(-9999, 0)
-		tween(panel, { Size = panel.Size, Position = panel.Position }, INSTANT)
+		panel.Size, panel.Position = UDim2.new(0, min and self._minW or self._w, 0, 0), UDim2.fromOffset(-9999, 0)
+		tween(panel, { Position = panel.Position }, INSTANT)
 		panel.Visible = true
 		later(0, function()
 			local s = panel.AbsoluteSize
-			go(UDim2.fromOffset(s.X, s.Y), self._restorePos, ACCENT, 4, 1)
+			go(UDim2.fromOffset(s.X, s.Y), min and self._pillPos() or self._restorePos, ACCENT, 4, 1)
 			later(MORPH.Time, reveal)
 		end)
-	else
-		self._placeFab()
-		local function shrink()
-			self._covered = true
-			panel.Visible = false
-			go(fab.Size, fab.Position, INK, 24, 0)
-			later(MORPH.Time, function()
-				showButton()
-				self._fabHalo.Transparency = 0.1 -- one flash of the ring, where the menu went
-				tween(self._fabHalo, { Transparency = 0.72 }, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out))
-			end)
-		end
-		if self._covered then shrink(); return end
-		if not panel.Visible then showButton(); return end
-		if not shell.Visible then
-			dress(UDim2.fromOffset(panel.AbsoluteSize.X, panel.AbsoluteSize.Y), panel.Position, ACCENT, 4, 1, 1)
-		end
-		tween(shell, { BackgroundTransparency = 0 }, COVER)
-		later(COVER.Time, shrink)
 	end
+	local function showButton()
+		shell.Visible, panel.Visible = false, false
+		fab.Visible, self._fabShadow.Visible = true, true
+		self._covered, self._morph = false, nil
+	end
+	local function shrink()
+		self._covered = true
+		panel.Visible = false
+		go(fab.Size, fab.Position, INK, 24, 0)
+		later(MORPH.Time, function()
+			showButton()
+			self._fabHalo.Transparency = 0.1 -- one flash of the ring, where the menu went
+			tween(self._fabHalo, { Transparency = 0.72 }, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out))
+		end)
+	end
+	if there then reveal(); return end -- turned around before the old shape was covered
+	local toFab = not open and self._useFab
+	if toFab then self._placeFab() end
+	if not self._covered and not panel.Visible then -- the button is what is on screen
+		if toFab then showButton(); return end
+		dress(fab.Size, fab.Position, INK, 24, 0, 0)
+		self._covered = true
+	end
+	fab.Visible, self._fabShadow.Visible = false, false
+	local function move() if toFab then shrink() else reshape(not open) end end
+	if self._covered then move(); return end
+	if not shell.Visible then
+		dress(UDim2.fromOffset(panel.AbsoluteSize.X, panel.AbsoluteSize.Y), panel.Position, ACCENT, 4, 1, 1)
+	end
+	tween(shell, { BackgroundTransparency = 0 }, COVER)
+	later(COVER.Time, move)
 end
 
 function NEON:_nameTab() -- the opt-in page header
