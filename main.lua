@@ -203,6 +203,10 @@ for c in string.gmatch("ES MX AR CO PE VE CL EC GT CU BO DO HN PY SV NI CR PA UY
 for c in string.gmatch("SA AE EG MA DZ TN IQ JO KW LB LY OM QA SY YE BH SD PS", "%a+") do REGIONS[c] = "ar" end
 local CTRL_H, CTRL_R, CTRL_REST, CTRL_HOVER = 34, 8, 0.9, 0.83
 local TWEEN = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+-- the panel<->button morph, the button's own pop, and the info reveal (2026-12-28)
+local MORPH = TweenInfo.new(0.26, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local POP = TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local REVEAL = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local ZOOM_MIN = 0.35 -- smallest Size/grip factor; below this the rows stop being readable
 -- ⭐ ONE TWEEN PER INSTANCE: cancel and destroy the one still running before starting the next.
 -- The old one-liner threw the handle away, so a mouse swept across N rows left N live Tweens racing on
@@ -541,7 +545,21 @@ local function addDesc(left, cfg)
 		Size = UDim2.fromOffset(20, 16) })
 	local ii = makeIcon(refs.info, "info", 13)
 	ii.AnchorPoint, ii.Position, ii.ImageTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), 0.45
-	listen(refs.info.MouseButton1Click, function() refs.peek = not refs.peek; rowDesc(refs) end)
+	-- ⭐ the description used to appear and vanish on the spot (2026-12-28, user "nunjukin informasi setting
+	-- dengan memencet i itu keknya bisa di improve lagi"). It fades in now, and the icon itself lights up in the
+	-- accent colour while a row is open, so you can see at a glance which ones you expanded.
+	listen(refs.info.MouseButton1Click, function()
+		refs.peek = not refs.peek
+		rowDesc(refs)
+		if refs.desc and refs.desc.Visible then
+			refs.desc.TextTransparency = 1
+			tween(refs.desc, { TextTransparency = 0.3 }, REVEAL)
+		end
+		if ii then
+			ii.ImageColor3 = refs.peek and ACCENT or INK
+			tween(ii, { ImageTransparency = refs.peek and 0.05 or 0.45 }, REVEAL)
+		end
+	end)
 	rowDesc(refs)
 	return d -- so a row can update its own sub-caption later (see Button's SetDesc)
 end
@@ -574,7 +592,7 @@ function NEON:CreateWindow(cfg)
 	local panel = new("Frame", { Parent = gui, BackgroundColor3 = ACCENT, BorderSizePixel = 0,
 		Position = UDim2.fromOffset(60, 60), Size = UDim2.new(0, W, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, ClipsDescendants = true, Active = true })
-	corner(panel, 4)   -- uniform 4px corners, no black outline (soft shadow instead)
+	win._panelCorner = corner(panel, 4) -- kept: the morph rounds it up to the button's radius and back
 	vlist(panel, 0)
 	win._panel = panel
 	RESP.win, RESP.searching = win, false
@@ -717,7 +735,7 @@ function NEON:CreateWindow(cfg)
 		shadow.Position = UDim2.fromOffset(px - SH, py - SH_TOP + SH_DROP)
 		shadow.Size = UDim2.fromOffset(s.X + SH * 2, s.Y + SH_TOP + SH_BOT)
 		shadow.Visible = panel.Visible
-		local show = panel.Visible and not win._min
+		local show = panel.Visible and not win._min and not win._morphing
 		moveH.Visible = show; resizeH.Visible = show
 		moveH.Position = UDim2.fromOffset(px + s.X / 2, py + s.Y - 7)
 		resizeH.Position = UDim2.fromOffset(px + s.X, py + s.Y)
@@ -1020,7 +1038,24 @@ function NEON:CreateWindow(cfg)
 	-- MENU BUTTON: what the closed menu becomes when the user prefers it over the pill. Drag to place, tap to open.
 	local fab = new("TextButton", { Parent = gui, ZIndex = 46, Visible = false, Text = "", AutoButtonColor = false,
 		BackgroundColor3 = INK, BorderSizePixel = 0, Size = UDim2.fromOffset(48, 48) })
-	corner(fab, 14); stroke(fab, 1.5, ACCENT, 0.4)
+	-- ⭐ the button was a flat square with a hairline (2026-12-28, user "small buttonnya bs ga ya di perbarui lagi
+	-- supaya keliatan lebih menarik"). It gets the panel's own soft shadow, a vertical sheen, and it answers the
+	-- pointer: UIScale is free here because, unlike the panel, nothing else scales this object.
+	corner(fab, 16)
+	local fabStroke = stroke(fab, 1.5, ACCENT, 0.4)
+	new("UIGradient", { Parent = fab, Rotation = 90,
+		Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(206, 206, 206)) })
+	local fabScale = new("UIScale", { Parent = fab, Scale = 1 })
+	local fabShadow = new("ImageLabel", { Parent = gui, ZIndex = 45, BackgroundTransparency = 1, Visible = false,
+		Image = "rbxassetid://6014261993", ImageColor3 = Color3.new(0, 0, 0), ImageTransparency = 0.8,
+		ScaleType = Enum.ScaleType.Slice, SliceCenter = Rect.new(49, 49, 450, 450) })
+	win._fabScale, win._fabShadow, win._fabStroke = fabScale, fabShadow, fabStroke
+	listen(fab.MouseEnter, function()
+		tween(fabScale, { Scale = 1.08 }, POP); tween(fabStroke, { Transparency = 0 }, REVEAL)
+	end)
+	listen(fab.MouseLeave, function()
+		tween(fabScale, { Scale = 1 }, POP); tween(fabStroke, { Transparency = 0.4 }, REVEAL)
+	end)
 	if cfg.Icon then
 		local fi = makeIcon(fab, cfg.Icon, 28)
 		if fi then fi.AnchorPoint = Vector2.new(0.5, 0.5); fi.Position = UDim2.fromScale(0.5, 0.5) end
@@ -1034,6 +1069,9 @@ function NEON:CreateWindow(cfg)
 		x = math.clamp(x or (tonumber(prefs.bx) or 0) * safe.X, 8, math.max(8, safe.X - 56))
 		y = math.clamp(y or (tonumber(prefs.by) or 0.3) * safe.Y, 8, math.max(8, safe.Y - 56))
 		fab.Position = UDim2.fromOffset(x, y)
+		fabShadow.Position = UDim2.fromOffset(x - 14, y - 8)
+		fabShadow.Size = UDim2.fromOffset(48 + 28, 48 + 30)
+		fabShadow.Visible = fab.Visible
 		return x / math.max(safe.X, 1), y / math.max(safe.Y, 1)
 	end
 	listen(fab.InputBegan, function(i)
@@ -1096,7 +1134,8 @@ function NEON:CreateWindow(cfg)
 		body.Size = UDim2.new(1, 0, 0, 0)
 		panel.Size = UDim2.new(0, win._minW, 0, 0)
 		win:_setMinStyle(true, TweenInfo.new(0))   -- apply minimized styling instantly
-		if win._useFab then panel.Visible = false; win._placeFab(); fab.Visible = true end
+		-- fab.Visible has to be set BEFORE _placeFab, which reads it to match the shadow
+		if win._useFab then panel.Visible = false; fab.Visible = true; win._placeFab() end
 		local vpx = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.X) or 1280
 		restPos = UDim2.fromOffset(math.floor((vpx - win._minW * win._scale.Scale) / 2), 20)   -- the on-screen (scaled) width
 	end
@@ -1471,16 +1510,83 @@ function NEON:Palette() return INK, ACCENT, INK:Lerp(ACCENT, 0.45), DANGER end
 function NEON:Say(label, text, upper) return say(label, text, upper) end
 function NEON:Tr(text) return tr(text) end
 function NEON:IsOpen() return self._panel.Visible and not self._min end
+-- ⭐ THE PANEL MORPHS INTO THE BUTTON AND BACK (2026-12-28, user "transisi dari menu kalau misal dengan small
+-- button di improve lagi dong ... tambahin semacam transisi morph juga"). This used to be a bare Visible swap:
+-- the window blinked out and the button blinked in somewhere else, with nothing saying they were the same thing.
+-- Three details make it work. The panel ALREADY clips its descendants, so the rows are covered by the shrinking
+-- box instead of squashing. AutomaticSize must be off for the height to tween at all (the same freeze _toggleMin
+-- does) and goes back on at the end. And the rest height is only knowable while the panel is open, so it is
+-- captured on the way IN and replayed on the way OUT -- a first-ever open with nothing captured just shows.
+-- A token guards against a spammed toggle: a stale tween's finish must not restore over a newer one.
+-- The shadow and the drag handles ride the panel from the Heartbeat loop, so the shadow shrinks along for free
+-- and `_morphing` is what stops the handles sliding into the button with it.
 function NEON:SetOpen(open)
 	if self._closePopup then self:_closeAnyPopup() end
+	local panel, fab = self._panel, self._fab
+	self._morphTok = (self._morphTok or 0) + 1
+	local tok, scale = self._morphTok, math.max(self._scale.Scale, 0.01)
+	local box = UDim2.fromOffset(48 / scale, 48 / scale)
+	-- ⭐ SELF-HEALING (caught by the spam-toggle test, 2026-12-28). Bumping the token above makes every tween
+	-- already in flight return without finishing, so whatever it was going to put back -- AutomaticSize, the
+	-- size, the corner, the _morphing flag -- never gets put back. Toggling fast enough then left the panel
+	-- frozen at a fixed height with the drag handles hidden for good. Any path that does NOT start its own
+	-- morph has to undo that itself, so both early exits below go through here first.
+	local function settle()
+		self._morphing = false
+		panel.AutomaticSize = Enum.AutomaticSize.Y
+		panel.Size = UDim2.new(0, self._min and self._minW or self._w, 0, 0)
+		self._panelCorner.CornerRadius = UDim.new(0, 4)
+	end
 	if open then
-		self._fab.Visible = false
-		self._panel.Visible = true
+		-- read the minimised state BEFORE _toggleMin clears it: an expand tweens the body while the morph
+		-- tweens the panel, and with AutomaticSize off the panel would stop following the body. One or the
+		-- other, never both -- coming back from minimised just expands, as it always did.
+		local wasMin = self._min
 		if self._min and not self._accordion then self:_toggleMin() end
+		local grow = fab.Visible and self._morphH and not wasMin
+		fab.Visible = false; self._fabShadow.Visible = false
+		self._fabScale.Scale = 1
+		panel.Visible = true
+		if not grow then settle(); panel.Position = self._restorePos or panel.Position; return end
+		self._morphing = true
+		panel.AutomaticSize = Enum.AutomaticSize.None
+		panel.Position, panel.Size = fab.Position, box
+		self._panelCorner.CornerRadius = UDim.new(0, 16)
+		tween(self._panelCorner, { CornerRadius = UDim.new(0, 4) }, MORPH)
+		tween(panel, { Size = UDim2.new(0, self._w, 0, self._morphH),
+			Position = self._restorePos or panel.Position }, MORPH)
+		task.delay(MORPH.Time, function()
+			if self._morphTok ~= tok then return end
+			self._morphing = false
+			panel.AutomaticSize = Enum.AutomaticSize.Y
+			panel.Size = UDim2.new(0, self._w, 0, 0)
+		end)
 	elseif self._useFab then
-		self._panel.Visible = false
-		self._placeFab()
-		self._fab.Visible = true
+		self._placeFab()  -- the button's spot is the morph target, so settle it first
+		if self._min or self._accordion then   -- minimised: no body to shrink, just swap
+			settle()
+			panel.Visible = false; fab.Visible = true; self._fabShadow.Visible = true
+			return
+		end
+		self._morphing = true
+		self._morphH = panel.AbsoluteSize.Y / scale
+		self._restorePos = panel.Position
+		panel.AutomaticSize = Enum.AutomaticSize.None
+		panel.Size = UDim2.new(0, self._w, 0, self._morphH)
+		tween(self._panelCorner, { CornerRadius = UDim.new(0, 16) }, MORPH)
+		tween(panel, { Size = box, Position = fab.Position }, MORPH)
+		task.delay(MORPH.Time, function()
+			if self._morphTok ~= tok then return end
+			self._morphing = false
+			panel.Visible = false
+			panel.AutomaticSize = Enum.AutomaticSize.Y
+			panel.Size = UDim2.new(0, self._w, 0, 0)
+			panel.Position = self._restorePos
+			self._panelCorner.CornerRadius = UDim.new(0, 4)
+			fab.Visible = true; self._fabShadow.Visible = true
+			self._fabScale.Scale = 0.4
+			tween(self._fabScale, { Scale = 1 }, POP)
+		end)
 	elseif not self._min then self:_toggleMin() end
 end
 
