@@ -1547,11 +1547,22 @@ function NEON:SetOpen(open)
 	-- size, the corner, the _morphing flag -- never gets put back. Toggling fast enough then left the panel
 	-- frozen at a fixed height with the drag handles hidden for good. Any path that does NOT start its own
 	-- morph has to undo that itself, so both early exits below go through here first.
-	local function settle()
+	-- ⛔ IT MUST GO THROUGH tween(), NOT PLAIN ASSIGNMENT (2026-12-28, user "tadi sempet ngebug begini" with a
+	-- shot of the panel stuck at button size). tween() only cancels an earlier tween when it is called AGAIN for
+	-- the same object, so writing Size directly left the shrink still running: it kept driving the panel down to
+	-- the 48px box over the next quarter second and won. What you saw was not the button but the PANEL frozen at
+	-- the button's rect -- light background, 16px corner, clipped to the top-left of its own navbar. A zero-length
+	-- tween cancels the one in flight and applies the value in the same call.
+	-- ⚠ ONE call for the panel, never two: tween() keys its cancel on the OBJECT, so a second call here would
+	-- cancel the first before a zero-length tween had a frame to apply it. Size and Position travel together.
+	local INSTANT = TweenInfo.new(0)
+	local function settle(pos)
 		self._morphing = false
 		panel.AutomaticSize = Enum.AutomaticSize.Y
-		panel.Size = UDim2.new(0, self._min and self._minW or self._w, 0, 0)
-		self._panelCorner.CornerRadius = UDim.new(0, 4)
+		local props = { Size = UDim2.new(0, self._min and self._minW or self._w, 0, 0) }
+		if pos then props.Position = pos end
+		tween(panel, props, INSTANT)
+		tween(self._panelCorner, { CornerRadius = UDim.new(0, 4) }, INSTANT)
 	end
 	if open then
 		-- read the minimised state BEFORE _toggleMin clears it: an expand tweens the body while the morph
@@ -1563,7 +1574,7 @@ function NEON:SetOpen(open)
 		fab.Visible = false; self._fabShadow.Visible = false
 		self._fabScale.Scale = 1
 		panel.Visible = true
-		if not grow then settle(); panel.Position = self._restorePos or panel.Position; return end
+		if not grow then settle(self._restorePos or panel.Position); return end
 		self._morphing = true
 		panel.AutomaticSize = Enum.AutomaticSize.None
 		panel.Position, panel.Size = fab.Position, box
