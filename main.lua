@@ -583,7 +583,9 @@ function NEON:CreateWindow(cfg)
 	win._scale = new("UIScale", { Parent = panel, Scale = cfg.Scale or 1 })
 	-- RESPONSIVE FIT. Big screen: uniform scale, exactly as before. Once that would push the text under 90%, switch to
 	-- the compact layout: text stays at full size, the panel narrows and the list takes the height that is left.
-	local COMPACT_AT, MIN_W, EDGE = 0.9, 380, 12
+	-- FILL = the most of a small screen's width the panel may take; NOTCH = the same for the minimised pill.
+	-- Both are ON-SCREEN fractions (2026-12-28); without them compact mode took every pixel it was offered.
+	local COMPACT_AT, MIN_W, EDGE, FILL, NOTCH = 0.9, 380, 12, 0.84, 0.46
 	win._w, win._minW, win._searchW = W, 392, 210
 	local function autofit(gripping)
 		local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
@@ -597,14 +599,23 @@ function NEON:CreateWindow(cfg)
 		local scale, w, listH = zoom or fit, W, LIST_H
 		if compact then
 			local room = vp.X - EDGE * 2
+			-- ⭐ A COMPACT PANEL MUST NOT EAT THE SCREEN (2026-12-28, a customer: "Why we made it so big? It's
+			-- like my full screen"). `room` is everything the viewport has, so the panel asked for ALL of it:
+			-- on a 700-wide window w came out 676 = 96% of the screen. Ask for FILL of the width instead.
+			-- MIN_W still wins on a truly narrow phone, and the scale line below still measures against the
+			-- REAL room, so a panel can never overflow -- it just stops claiming the whole display.
+			local want = math.max(math.min(room, vp.X * FILL), MIN_W)
 			scale = math.max(base, zoom or base)
-			w = math.clamp(math.min(W * (zoom or base), room) / scale, MIN_W, W)
+			w = math.clamp(math.min(W * (zoom or base), want) / scale, MIN_W, W)
 			scale = math.min(scale, room / w) -- narrower than MIN_W: only now does the text shrink
 			listH = math.clamp((vp.Y - EDGE * 2) / scale - 154, 96, LIST_H) -- 154 = compact nav + status + tabs + footer
 		end
 		w = math.floor(w)
 		win._w, win._scrollMaxH = w, math.floor(listH)
-		win._minW = math.min(392, math.floor((vp.X - EDGE * 2) / scale))
+		-- ⭐ the pill is sized in PANEL space but drawn at `scale`, so its cap has to be an ON-SCREEN one: a flat
+		-- 392 was 56% of a 700-wide screen (user 2026-12-28 "notch di atas pas minimize, di screen kecil gede
+		-- banget"). 240 is the floor -- the header row (menu, title, search) still fits at that width.
+		win._minW = math.floor(math.clamp(math.min(392, vp.X * NOTCH / scale, (vp.X - EDGE * 2) / scale), 240, 392))
 		RESP.compact, RESP.narrow = compact, compact and w < 600
 		win._scale.Scale = scale
 		for _, t in ipairs({ RESP.rows, RESP.descs, RESP.left, RESP.panels, RESP.boxes, RESP.lists, TEXTS }) do -- forget what the caller destroyed
