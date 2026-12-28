@@ -1041,26 +1041,40 @@ function NEON:CreateWindow(cfg)
 	-- ⭐ the button was a flat square with a hairline (2026-12-28, user "small buttonnya bs ga ya di perbarui lagi
 	-- supaya keliatan lebih menarik"). It gets the panel's own soft shadow, a vertical sheen, and it answers the
 	-- pointer: UIScale is free here because, unlike the panel, nothing else scales this object.
-	corner(fab, 16)
+	-- ⭐ A CIRCLE, NOT A ROUNDED SQUARE (2026-12-28, second pass: user "bisa di improve lagi ini"). A 48px square
+	-- at radius 16 reads as a cropped tile over the game world; at 24 it is a true circle and looks placed rather
+	-- than left over. The halo is a bigger circle sitting BEHIND the glyph (ZIndex 0 against its default 1) and
+	-- outside the button's own bounds -- a TextButton does not clip, so it spills as a soft accent ring. It also
+	-- flashes once when the panel lands in the button, which is what points the eye at where the menu went.
+	corner(fab, 24)
 	local fabStroke = stroke(fab, 1.5, ACCENT, 0.4)
 	new("UIGradient", { Parent = fab, Rotation = 90,
 		Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(206, 206, 206)) })
+	-- the ring is a STROKE on an empty frame, not a filled circle: ZIndexBehavior here is Sibling, so a child
+	-- draws over its parent -- a filled halo would wash 12% accent across the whole button and the glyph with it.
+	local fabHalo = new("Frame", { Parent = fab, ZIndex = 0, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 14, 1, 14) })
+	corner(fabHalo, 32)
+	local fabRing = stroke(fabHalo, 2, ACCENT, 0.72)
 	local fabScale = new("UIScale", { Parent = fab, Scale = 1 })
+	win._fabHalo = fabRing
 	local fabShadow = new("ImageLabel", { Parent = gui, ZIndex = 45, BackgroundTransparency = 1, Visible = false,
 		Image = "rbxassetid://6014261993", ImageColor3 = Color3.new(0, 0, 0), ImageTransparency = 0.8,
 		ScaleType = Enum.ScaleType.Slice, SliceCenter = Rect.new(49, 49, 450, 450) })
 	win._fabScale, win._fabShadow, win._fabStroke = fabScale, fabShadow, fabStroke
-	listen(fab.MouseEnter, function()
-		tween(fabScale, { Scale = 1.08 }, POP); tween(fabStroke, { Transparency = 0 }, REVEAL)
-	end)
-	listen(fab.MouseLeave, function()
-		tween(fabScale, { Scale = 1 }, POP); tween(fabStroke, { Transparency = 0.4 }, REVEAL)
-	end)
+	local function fabState(hover, press)
+		tween(fabScale, { Scale = press and 0.9 or (hover and 1.08 or 1) }, POP)
+		tween(fabStroke, { Transparency = (hover or press) and 0 or 0.4 }, REVEAL)
+		tween(fabRing, { Transparency = (hover or press) and 0.35 or 0.72 }, REVEAL)
+	end
+	win._fabState = fabState
+	listen(fab.MouseEnter, function() fabState(true, false) end)
+	listen(fab.MouseLeave, function() fabState(false, false) end)
 	if cfg.Icon then
 		local fi = makeIcon(fab, cfg.Icon, 28)
 		if fi then fi.AnchorPoint = Vector2.new(0.5, 0.5); fi.Position = UDim2.fromScale(0.5, 0.5) end
 	else
-		new("TextLabel", { Parent = fab, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), TextColor3 = ACCENT,
+		new("TextLabel", { Parent = fab, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), TextColor3 = ACCENT, ZIndex = 2,
 			Text = string.upper(string.sub(tostring(cfg.Title or "N"), 1, 1)), FontFace = bodyFont(Enum.FontWeight.Heavy), TextSize = 24 })
 	end
 	win._fab, win._useFab = fab, prefs.button == true or (prefs.button == nil and cfg.MenuButton == true)
@@ -1077,6 +1091,7 @@ function NEON:CreateWindow(cfg)
 	listen(fab.InputBegan, function(i)
 		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
 		local from, at, moved = i.Position, fab.Position, false
+		fabState(false, true)   -- presses in, springs back on release (POP overshoots, so it reads as a button)
 		dragTrack(fab, function(m)
 			local d = m.Position - from
 			if not moved and math.abs(d.X) + math.abs(d.Y) < 8 then return end -- a shaky tap is still a tap
@@ -1085,6 +1100,7 @@ function NEON:CreateWindow(cfg)
 		end)
 		onRelease(i, function()
 			dragTrack(fab, nil)
+			fabState(false, false)
 			if moved then win:_pref("bx", prefs.bx) else win:SetOpen(true) end
 		end)
 	end)
@@ -1586,6 +1602,11 @@ function NEON:SetOpen(open)
 			fab.Visible = true; self._fabShadow.Visible = true
 			self._fabScale.Scale = 0.4
 			tween(self._fabScale, { Scale = 1 }, POP)
+			if self._fabHalo then     -- one flash, so the eye follows the panel into the button
+				self._fabHalo.Transparency = 0.1
+				tween(self._fabHalo, { Transparency = 0.72 }, TweenInfo.new(0.45,
+					Enum.EasingStyle.Quad, Enum.EasingDirection.Out))
+			end
 		end)
 	elseif not self._min then self:_toggleMin() end
 end
